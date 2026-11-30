@@ -56,7 +56,7 @@ def bench(xpu_kwargs, model="meta-llama/Llama-3.1-70B", batch=32,
         "TPOT_ms": tpot,
         "decode_tok_s": dec["Throughput"],              # batch / TPOT
         "per_user_tok_s": 1e3 / tpot,
-        "e2e_s": (ttft + out * tpot) / 1e3,             # one request, TPOT at full context
+        "e2e_s": (ttft + out * tpot) / 1e3,             # upper bound: TPOT is the LAST token (context = in + out)
         "prefill_MFU": mfu(pre),
         "decode_MFU": mfu(dec),
         "decode_comm_ms": st["Comm Latency (msec)"].values[0],
