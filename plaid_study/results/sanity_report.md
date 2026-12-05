@@ -44,15 +44,17 @@
 ## 4. Two-level collective model
 
 - **PASS** 4-GPU AR 64 MiB, NVLink: 73.6 us (hand calc 73.6)
-- **PASS** 4-GPU AR 64 MiB, Plaid K4 direct: 18.5 us (hand calc 18.5)
-  - if the 3 links shared ONE 2.5 TB/s interface it would be 45.4 us; as a ring over 2.5 TB/s links 45.6 us. The model uses neither (each peer has its own link).
+- **PASS** 4-GPU AR 64 MiB, Plaid K4 direct: 14.5 us (hand calc 14.5)
+  - if the 3 links shared ONE 2.5 TB/s interface it would be 41.4 us; as a ring over 2.5 TB/s links 41.6 us. The model uses neither (each peer has its own link).
 - **PASS** Bandwidth term: NVLink 67.1 us vs K4 13.4 us -> 5.0x faster on package
 - **PASS** TP=8 spans 2 packages (4 GPUs each)
 - **PASS** EP=4 at stride 4 (TP=4 inside) gets no on-package peers
 - **PASS** EP=8 at stride 2 has 2 peers per package
-- **PASS** 8-GPU AR uses both levels: intra 13.5 us + inter 11.7 us (+5 us) = 30.2 us vs NVLink 86.8 us
+- **PASS** 8-GPU AR uses both levels: intra 13.5 us + inter 11.7 us (+6 us start-up) = 31.2 us vs NVLink 86.8 us
+- **PASS** Start-up per level: 8-GPU AR on Plaid pays 6 us (package + switch), on A 5 us; 4-GPU AR inside a package pays 1 us
+- **PASS** A2A spanning both levels runs them in parallel: pays max start-up = 5 us
 - **PASS** A2A whose peers are all in other packages is unchanged by Plaid
-  - small (16 KiB) 4-GPU AR: NVLink 6.52 us, Plaid 5.10 us -- both dominated by GenZ's fixed 5 us start-up overhead.
+  - small (16 KiB) 4-GPU AR: NVLink 6.52 us, Plaid 1.10 us -- both dominated by the fixed start-up (5 us across the switch, 1 us on the package).
 
 ## 5. Memory capacity enforcement
 
@@ -77,7 +79,7 @@
 
 - **PASS** Memory-bound decode speeds up with 2x HBM BW: TPOT A 2.88 -> B 1.97 ms
 - **PASS** Compute-bound prefill work is unchanged by HBM BW: A 4555 ms, B 4555 ms of compute-bound ops
-- **PASS** Prefill TP=4 comm on package: A 1384.0 ms -> C 277.4 ms
+- **PASS** Prefill TP=4 comm on package: A 1384.0 ms -> C 276.8 ms
 - **PASS** Utilisations bounded: prefill MFU 0.74, decode HBM 0.75
 
 ## Result

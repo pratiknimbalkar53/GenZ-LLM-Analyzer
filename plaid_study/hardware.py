@@ -92,10 +92,20 @@ PLAID_PKG = LinkLevel(name="Plaid_K4_package", topology="FullyConnected",
                       bw_per_dir_gbps=2_500.0, latency_us=0.050,
                       links_per_gpu=3, group_size=4)
 
-# GenZ's fixed per-collective software/start-up overhead (5e-6 s in
-# GenZ/collective_times.py for AllReduce, AllGather and All-to-All; not for
-# point-to-point pipeline sends). Kept identical for every configuration.
-GENZ_COLLECTIVE_OVERHEAD_US = 5.0
+# Fixed per-collective start-up cost (the alpha term of the alpha-beta model:
+# kernel launch, inter-GPU barriers/flags and handshakes). GenZ uses 5e-6 s for
+# every AllReduce, AllGather and All-to-All (GenZ/collective_times.py); point-to-
+# point pipeline sends pay none. This study charges it per network level:
+#   * NVLink switch level:  5 us (GenZ's value; NCCL-class collectives)
+#   * Plaid K4 package:     1 us (direct 50 ns links, 4 peers; tuned one-shot
+#                                 kernels approach the ~1.4 us GB200 floor)
+# A collective pays the start-up of each level it uses. Sequential phases (the
+# two-level AllReduce/AllGather) add; All-to-All runs both levels at once, so it
+# pays the larger one. Config A has no package level, so it always pays 5 us.
+GENZ_COLLECTIVE_OVERHEAD_US = 5.0          # GenZ's original uniform value
+COLLECTIVE_OVERHEAD_UNIFORM = False        # True: GenZ's rule, one flat value per collective
+SWITCH_COLLECTIVE_OVERHEAD_US = 5.0
+PKG_COLLECTIVE_OVERHEAD_US = 1.0
 
 
 @dataclass(frozen=True)
@@ -176,7 +186,9 @@ def dump_configs(path):
         "units": "decimal (1 TB/s = 1e12 B/s); bandwidth per direction unless noted",
         "configs": {k: c.to_dict() for k, c in CONFIGS.items()},
         "gpu_counts": list(GPU_COUNTS),
-        "collective_overhead_us": GENZ_COLLECTIVE_OVERHEAD_US,
+        "collective_overhead_us": {"switch": SWITCH_COLLECTIVE_OVERHEAD_US,
+                                   "package": PKG_COLLECTIVE_OVERHEAD_US,
+                                   "genz_uniform_reference": GENZ_COLLECTIVE_OVERHEAD_US},
         "efficiency": {"compute": COMPUTE_EFF, "memory": MEMORY_EFF, "comm": COMM_EFF},
         "derived": {
             "Rubin NVLink6 per GPU bidirectional TB/s": 2 * NVLINK6.bw_per_dir_gbps / 1e3,

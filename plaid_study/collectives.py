@@ -50,9 +50,16 @@ from . import hardware as _hw
 from .hardware import SystemConfig, COMM_EFF
 
 
-def _overhead_s() -> float:
-    # read at call time so sensitivity studies can override it
-    return _hw.GENZ_COLLECTIVE_OVERHEAD_US * 1e-6
+def _overhead_s(p: int, q: int, parallel: bool = False) -> float:
+    """Start-up cost of a collective with p peers per package over q packages.
+
+    Read at call time so sensitivity studies can override the constants.
+    """
+    if _hw.COLLECTIVE_OVERHEAD_UNIFORM:
+        return _hw.GENZ_COLLECTIVE_OVERHEAD_US * 1e-6
+    o_pk = _hw.PKG_COLLECTIVE_OVERHEAD_US * 1e-6 if p > 1 else 0.0
+    o_sw = _hw.SWITCH_COLLECTIVE_OVERHEAD_US * 1e-6 if q > 1 else 0.0
+    return max(o_pk, o_sw) if parallel else o_pk + o_sw
 
 
 @dataclass
@@ -111,7 +118,7 @@ def collective_time(kind: str, data: float, g: int, stride: int,
     pkg, sw = _levels(cfg)
     P = pkg.group_size if pkg else 1
     p, q = group_locality(g, stride, P)
-    O = _overhead_s()
+    O = _overhead_s(p, q, parallel=(kind == "A2A"))
     r.overhead_s = O
 
     if kind == "AR":

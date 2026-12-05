@@ -57,7 +57,12 @@ Changing any of these is a one-line edit in `hardware.py`.
 - **Bandwidth units.** GenZ reads "GB/s" as 2³⁰ bytes per second. Passing 19,200 directly would overstate HBM bandwidth by 7.4%. All bandwidths are therefore converted from decimal TB/s.
 - **Capacity units.** Capacity is taken as GiB, the same convention as GenZ's built-in systems. HBM4 stacks are binary-sized.
 - **Link bandwidth is per direction.** GenZ's own H100 (450) and B100 (900) entries match NVLink 4 and 5 per-direction bandwidth. Rubin NVLink 6 is therefore entered as 1.5 TB/s per direction, and each Plaid link as 2.5 TB/s per direction.
-- **Latency is per algorithm step.** GenZ charges link latency once per step or hop, not once per collective. GenZ also adds a fixed **5 µs start-up overhead to every AllReduce, AllGather and All-to-All**; this is kept for all configurations. NVLink per-hop latency is 0.25 µs, the value GenZ uses for its Blackwell NVLink-5 systems.
+- **Latency is per algorithm step.** GenZ charges link latency once per step or hop, not once per collective. NVLink per-hop latency is 0.25 µs, the value GenZ uses for its Blackwell NVLink-5 systems.
+- **Fixed start-up cost per collective, charged per network level.** Every AllReduce, AllGather and All-to-All also pays a fixed start-up cost: the α term of the α–β (Hockney) model. It covers kernel launch, inter-GPU barriers and flag handshakes, and doesn't shrink with bandwidth. GenZ uses one value, 5 µs, everywhere. This study uses:
+  - **5 µs for a collective across the NVLink switch** (GenZ's value; NCCL-class collectives). Config A always pays this.
+  - **1 µs for a collective inside a Plaid package.** The four GPUs are joined by direct 50 ns links, and barrier cost grows with group size. Published low-latency AllReduce kernels reach 2.4 µs on 4 GB200s against a measured floor of about 1.4 µs, so 1 µs assumes a purpose-built on-package collective.
+  - A collective pays the start-up of each level it uses. The two-level AllReduce and AllGather run the levels one after the other, so they pay both (1 + 5 = 6 µs, more than A's 5 µs). All-to-All runs both levels at once and pays the larger (5 µs). Pipeline sends pay none, as in GenZ.
+  - The previous uniform 5 µs is kept as a sensitivity case (section 6).
 - **Precision.** GenZ doubles throughput for FP8 relative to its base FLOPS value. The base value is set so the effective peak is exactly 4 PF in BF16 and 17.5 PF in FP8. In FP8 runs, weights, KV cache, activations and collective payloads are all 1 byte.
 - **Efficiencies.** Compute, memory and communication efficiency are all 1.0, which is the GenZ default.
 
@@ -81,7 +86,7 @@ Changing any of these is a one-line edit in `hardware.py`.
 **Pipeline sends** use the package link when both stages share a package.
 
 **Checks.**
-- A 4-GPU AllReduce of 64 MiB takes 73.6 µs on NVLink and 18.5 µs on the package; both match hand calculations. The 18.5 µs is not what a ring or a shared 5 TB/s interface would give (≈45 µs).
+- A 4-GPU AllReduce of 64 MiB takes 73.6 µs on NVLink and 14.5 µs on the package (including 5 µs and 1 µs of start-up); both match hand calculations. The 14.5 µs is not what a ring or a shared interface would give (≈41 µs).
 - With the package level removed, the model reproduces GenZ's native collective times exactly.
 
 **Conservative choices.** Package and NVLink bandwidth are never pooled for one transfer. NVLink is not used when all peers are inside the package.
@@ -177,12 +182,12 @@ Plot `09` shows the advantage over A continuously from 25 to 3,200 tok/s/user.
 | vs. A | Time per output token | Time to first token | Best throughput at ≥50 tok/s/user | **at ≥100 tok/s/user** | at ≥200 tok/s/user |
 |---|---|---|---|---|---|
 | **B: 2× HBM** | 1.21–1.74× faster | 1.00–1.04× | 1.4–3.5× | **1.9–4.4×** | 2.0–8.5× |
-| **C: Plaid links** | 1.04–1.15× faster | 1.10–1.41× faster | 1.00–1.14× | **1.00–1.88×** | 1.0–4.1× |
-| **D: Full Plaid** | 1.41–1.85× faster | 1.10–1.47× faster | 1.5–3.6× | **1.9–4.9×** | 2.0–14× |
+| **C: Plaid links** | 1.12–1.78× faster | 1.10–1.42× faster | 1.00–1.15× | **1.00–1.81×** | 1.0–3.1× |
+| **D: Full Plaid** | 1.73–2.95× faster | 1.10–1.48× faster | 1.7–3.8× | **1.9–4.9×** | 2.0–17× |
 
-Ranges cover all nine models in both BF16 and FP8, at 72 GPUs with 8K context.
+Ranges cover all nine models in both BF16 and FP8, at 72 GPUs with 8K context. Collective start-up is 1 µs inside a package and 5 µs across the NVLink switch (see Method). Under GenZ's original flat 5 µs, C's TPOT gain would be 1.04–1.15× and D's 1.41–1.85×; the throughput columns change much less.
 
-**The faster the per-user target, the bigger Plaid's advantage.** A must shrink its batch to keep each user fast, while D can keep large batches at the same speed. Near the top of A's speed range the ratio grows very large: Llama 405B FP8 reaches 200 tok/s/user on A only at batch 32 (19K tok/s for the rack), against 276K tok/s on D, which is 14×. Llama 405B in BF16 can't reach 200 tok/s/user on A at all (A tops out at 171), while D reaches 348.
+**The faster the per-user target, the bigger Plaid's advantage.** A must shrink its batch to keep each user fast, while D can keep large batches at the same speed. Near the top of A's speed range the ratio grows very large: Llama 405B FP8 reaches 200 tok/s/user on A only at batch 32 (19K tok/s for the rack), against 334K tok/s on D, which is 17×. Llama 405B in BF16 can't reach 200 tok/s/user on A at all (A tops out at 171), while D reaches 320.
 
 **Plot `09` is jagged at high targets.** The sweep's batch and parallelism grid is discrete, and the best layout switches abruptly near each configuration's ceiling.
 
@@ -202,37 +207,43 @@ When the parallelism can also change, the extra capacity lets the model run on f
 
 | Model | Layout on A | Layout on D |
 |---|---|---|
-| Llama 70B | TP4 (18 replicas) | TP1 (72 replicas) |
+| Llama 70B | TP4 (18 replicas) | TP2 (36 replicas) |
 | DeepSeek-V3, Kimi K2, GLM-4.5, Qwen3-Coder | TP8 (9 replicas) | TP4 (18 replicas) |
 | Qwen3-235B, Llama 4 Maverick | TP4 | TP2 |
 
 That roughly doubles rack throughput or more. In BF16, DeepSeek-V3 doesn't fit on 4 Rubin GPUs at all, but does fit on 4 Plaid GPUs (plot `06`).
 
-### 3. The Plaid package helps prefill most
+### 3. The Plaid package speeds prefill, and decode when collectives stay on the package
 
 Prefill sends large tensor-parallel AllReduces, which is where link bandwidth matters. With TP inside the package, those collectives run about 5× faster.
-- TTFT improves 1.10–1.41×.
-- The communication part of prefill shrinks by up to 5×. Llama 70B FP8 at TP4, batch 32, 8K context goes from 347 ms to 70 ms of communication.
+- TTFT improves 1.10–1.42×.
+- The communication part of prefill shrinks by up to 5×. Llama 70B FP8 at TP4, batch 32, 8K context goes from 347 ms to 69 ms of communication.
 
-Decode collectives are small. Their cost is mostly GenZ's fixed 5 µs per-collective start-up, and faster links can't remove that. So on its own, C makes TPOT only 1.04–1.15× faster.
+Decode collectives are small, so their cost is mostly the fixed start-up, not bandwidth. A collective inside a package starts in 1 µs instead of 5 µs, so on its own C makes TPOT 1.12–1.78× faster.
+- The gain is largest where tensor parallelism stays inside the package and memory time is small: GPT-OSS-120B 1.50–1.78×, Llama 70B 1.29–1.49×.
+- It is smallest where expert-parallel All-to-All still crosses packages and pays 5 µs: DeepSeek-V3 1.18–1.24×, Qwen3-Coder 1.19–1.26×.
+- Under GenZ's flat 5 µs, C would give only 1.04–1.15×. Much of the decode gain therefore rests on building a fast on-package collective (see limitation 3).
 
-### 4. The package's value grows with model size and when TP spans packages
+### 4. TP placement: one package for decode, two for prefill
 
-At TP8, across two packages, the hierarchical AllReduce still keeps most of the traffic on-package (`tp_placement.csv`). C's gain over A is larger than at TP4 (FP8, batch 32, 8K context):
+Spanning two packages (TP8) and staying in one (TP4) favour different phases (`tp_placement.csv`, FP8, batch 32, 8K context):
+- **Prefill gains more at TP8.** The hierarchical AllReduce keeps three quarters of its bytes on the package links.
+- **Decode gains more at TP4.** A collective inside one package pays only the 1 µs start-up; across two it pays 1 + 5 µs, more than A's 5 µs.
 
 | Model | Placement | TTFT, C vs A | TPOT, C vs A |
 |---|---|---|---|
-| Llama 405B | TP4 | 1.21× | 1.06× |
-| Llama 405B | TP8 | 1.37× | 1.18× |
-| Qwen3-235B | TP4 | 1.19× | 1.13× |
-| Qwen3-235B | TP8 | 1.50× | 1.25× |
+| Llama 405B | TP4 | 1.21× | **1.23×** |
+| Llama 405B | TP8 | **1.37×** | 1.12× |
+| Qwen3-235B | TP4 | 1.19× | **1.34×** |
+| Qwen3-235B | TP8 | **1.49×** | 1.16× |
 
-Across all parallelism choices at 8K context, D raises the maximum per-user speed by 1.4–2.0× (`improvement_summary.csv`, `*_max_tok_s_user`). The fastest point uses wide TP (TP16–32 on D vs TP8–16 on A), which only pays off once the package makes those collectives cheaper:
+Across all parallelism choices at 8K context, D raises the maximum per-user speed by 1.7–3.8× (`improvement_summary.csv`, `*_max_tok_s_user`). On D the fastest layouts keep every collective inside one package (TP4 or EP4). Llama 405B is the exception: its weights need TP16–32, every collective then pays 1 + 5 µs, and it gains least:
 
 | Model (BF16) | A | D |
 |---|---|---|
-| Llama 405B | 171 tok/s | 348 tok/s (2.0×) |
-| Llama 70B | 436 tok/s | 767 tok/s (1.8×) |
+| Llama 405B | 171 tok/s | 320 tok/s (1.9×) |
+| Llama 70B | 436 tok/s | 906 tok/s (2.1×) |
+| DeepSeek-V3 | 472 tok/s | 1,315 tok/s (2.8×) |
 
 ### 5. Memory and links compound
 
@@ -241,36 +252,40 @@ D is better than B or C alone at nearly every point. The two improvements remove
 - Memory bandwidth shrinks the memory-bound part of each step.
 - The package shrinks the communication part.
 
-Once memory time has been halved, the remaining communication time is a bigger share of the step, so removing it helps more. At 100 tok/s/user, D's lead over B is largest on Llama 405B (FP8 3.3× vs 2.1×, BF16 3.8× vs 3.1×) and Kimi K2 (BF16 4.1× vs 3.5×).
+Once memory time has been halved, the remaining communication time is a bigger share of the step, so removing it helps more. At 100 tok/s/user, D's lead over B is largest on Llama 405B (FP8 3.7× vs 2.1×, BF16 4.1× vs 3.1×) and Kimi K2 (FP8 4.4× vs 3.9×).
 
 ### What the added models show
 
-- **Kimi K2 shows the biggest capacity effect.** At 100 tok/s/user, D gives 4.1× A's throughput in both BF16 and FP8. Its weights are 2.06 TB in BF16.
+- **Kimi K2 shows the biggest capacity effect.** At 100 tok/s/user, D gives 4.0× A's throughput in BF16 and 4.4× in FP8. Its weights are 2.06 TB in BF16.
   - On A in FP8, the best layout is TP8 with 9 replicas.
   - On D it is TP4 with 18 replicas at twice the batch.
-  - At the 50 tok/s/user chat tier in BF16 the gap is 3.6×. There, A needs TP16, so the rack holds only 4 replicas and 8 GPUs sit idle, while D fits the model in 4 GPUs (514 GB of weights per GPU).
+  - At the 50 tok/s/user chat tier in BF16 the gap is 3.8×. There, A needs TP16, so the rack holds only 4 replicas and 8 GPUs sit idle, while D fits the model in 4 GPUs (514 GB of weights per GPU).
 - **The Plaid package helps Llama 4 Maverick and GPT-OSS-120B prefill the most.** Both have little compute per token (17 B and 5 B active) relative to their hidden-state AllReduces, so prefill is unusually communication-heavy.
-  - Llama 4 Maverick TTFT: C 1.29–1.41×, D 1.32–1.47×.
-  - GPT-OSS-120B TTFT: C 1.20–1.26×, D 1.23–1.32×.
+  - Llama 4 Maverick TTFT: C 1.29–1.42×, D 1.33–1.48×.
+  - GPT-OSS-120B TTFT: C 1.21–1.30×, D 1.25–1.36×.
   - Llama 4 Maverick FP8, 32K-prompt prefill: NVLink communication shrinks 2.8×, from 20.7 ms to 7.4 ms (4.1 ms NVLink + 3.3 ms on-package), in a 46 ms step (plot `07b`).
 - **GPT-OSS-120B is the fastest model per user**: up to 3,600 tok/s/user on A and 7,200 on D in FP8 (2.0×). Even at 100 tok/s/user it runs at TP1, so the package can't help it (C 1.00×) and D's 1.9–2.1× comes entirely from HBM.
 - **Sliding-window attention multiplies capacity at long context.** GPT-OSS-120B (half its layers windowed to 128 tokens) and Llama 4 Maverick (3/4 of layers chunked to 8K) need far less KV cache at 128K. Llama 4 Maverick at batch 1 fits its full 1M-token context in every configuration.
 - **GLM-4.5 and Qwen3-Coder** behave like the other wide MoEs (DeepSeek-V3, Qwen3-235B).
-  - TPOT: B 1.25–1.42× faster, D 1.44–1.58×.
-  - Throughput at 100 tok/s/user: D 2.2–3.7×.
+  - TPOT: B 1.25–1.42× faster, D 1.74–1.81×.
+  - Throughput at 100 tok/s/user: D 2.5–3.5×.
   - GLM-4.5's 92 layers make it the model most limited by the fixed per-collective overhead. Its maximum per-user speed is the lowest of the MoEs (372 tok/s on A in BF16).
 
-### 6. Sensitivity: fixed collective overhead (`sensitivity_collective_overhead.csv`)
+### 6. Sensitivity: collective start-up cost (`sensitivity_collective_overhead.csv`)
 
-GenZ's 5 µs start-up per collective dominates decode communication and largely decides how much C can help. If both systems had a 1 µs overhead (e.g. well-tuned fused collectives), the TPOT gain from C would grow substantially:
+Decode collectives are small, so the fixed start-up per collective (the α term) decides most of their cost. This study uses 1 µs inside a package and 5 µs across the NVLink switch. Other choices, at the reference parallelism, FP8, 8K context, batch 1 and 64:
 
-| TPOT speed-up vs A | 5 µs (GenZ default) | 1 µs | 0 µs |
-|---|---|---|---|
-| Qwen3-235B FP8, batch 1: C | 1.20× | 1.71× | 2.91× |
-| Qwen3-235B FP8, batch 1: D | 1.24× | 1.91× | 4.02× |
-| All models, D (range) | 1.24–1.78× | 1.89–2.21× | 2.04–5.07× |
+| TPOT speed-up vs A | GenZ flat 5 µs (previous results) | **1 µs package / 5 µs switch (used)** | 1 µs everywhere | 0 µs |
+|---|---|---|---|---|
+| Qwen3-235B FP8, batch 1: C | 1.20× | **1.60×** | 1.52× | 2.91× |
+| Qwen3-235B FP8, batch 1: D | 1.24× | **1.67×** | 1.68× | 4.02× |
+| All models, D (range) | 1.24–1.78× | **1.67–5.02×** | 1.68–2.21× | 2.04–5.07× |
 
-**The decode results for C should be read as a lower bound.**
+- The top of the 1/5 µs range, 5.02×, is GPT-OSS-120B at batch 1, where start-up is nearly the whole decode step.
+- "1 µs everywhere" can give *smaller* gains than the baseline, because A gets faster too.
+- Straggler wait (ranks arriving late to a collective) isn't modelled. It grows with group size, so it would cost A's wider TP groups more.
+
+**Measuring real start-up on NVLink 6 and on Plaid's links is the most valuable next step.** The 1 µs on-package figure carries much of D's decode gain.
 
 ### 7. Sensitivity: on-chip memory bandwidth (`sensitivity_onchip_bw.csv`)
 
@@ -285,7 +300,7 @@ With unconstrained on-chip bandwidth:
 
 1. **ASTRA-sim is not used.** The two-level network is an explicit analytical model, documented above. Switch contention, congestion and link-level scheduling aren't simulated; the NVLink switch is assumed non-blocking, as the brief specifies.
 2. **No overlap between compute and communication.** All operators run in sequence (a GenZ assumption). This overstates communication's share and therefore slightly overstates C's benefit in prefill.
-3. **Fixed 5 µs collective overhead** is applied identically to A–D (see sensitivity 6).
+3. **Collective start-up cost is assumed, not measured.** 5 µs across the NVLink switch and 1 µs inside a package. The 1 µs needs a purpose-built on-package collective. Straggler wait (ranks arriving late to a collective) isn't modelled; it grows with group size, so it would cost A's wider TP groups more (see sensitivity 6).
 4. **Approximated MLA attention (DeepSeek-V3, Kimi K2).** MLA is approximated (see above). Per-GPU KV with TP is assumed to be split 2 ways, which sits between real TP-attention (fully replicated) and DP-attention.
    - **GPT-OSS-120B** is evaluated at BF16/FP8, not its native MXFP4 expert weights, and its attention sinks are ignored.
    - **Llama 4** chunked attention is modelled as a sliding window of the chunk size, which slightly overstates its attention cost.

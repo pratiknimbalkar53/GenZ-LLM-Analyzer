@@ -491,27 +491,39 @@ def representative_table(df):
     return t
 
 
+OVERHEAD_SCENARIOS = (            # (label, package us, switch us); None = GenZ uniform 5 us
+    ("GenZ uniform 5 us (previous)", None, None),
+    ("baseline 1/5 us", 1.0, 5.0),
+    ("tuned 1/1 us", 1.0, 1.0),
+    ("zero", 0.0, 0.0),
+)
+
+
 def sensitivity_table():
-    """Re-evaluate reference points with a smaller fixed collective overhead."""
+    """Re-evaluate reference points under other collective start-up costs."""
     from . import hardware as hw
     from .engine import evaluate
-    orig = hw.GENZ_COLLECTIVE_OVERHEAD_US
+    orig = hw.PKG_COLLECTIVE_OVERHEAD_US, hw.SWITCH_COLLECTIVE_OVERHEAD_US
     rows = []
     try:
-        for ov in (5.0, 1.0, 0.0):
-            hw.GENZ_COLLECTIVE_OVERHEAD_US = ov
+        for label, o_pk, o_sw in OVERHEAD_SCENARIOS:
+            hw.COLLECTIVE_OVERHEAD_UNIFORM = o_pk is None
+            if o_pk is not None:
+                hw.PKG_COLLECTIVE_OVERHEAD_US, hw.SWITCH_COLLECTIVE_OVERHEAD_US = o_pk, o_sw
             for mk in MODELS:
                 t, e, pp = REF[mk]
                 for B in (1, 64):
                     r = evaluate(mk, "fp8", B, CTX_MAIN, 1024, t, e, pp)
                     for ck in "ABCD":
-                        rows.append(dict(overhead_us=ov, model=mk, bits="fp8", batch=B,
+                        rows.append(dict(scenario=label, pkg_overhead_us=o_pk,
+                                         switch_overhead_us=o_sw, model=mk, bits="fp8", batch=B,
                                          input_len=CTX_MAIN, config=ck,
                                          tpot_ms=r[ck]["tpot_ms"], ttft_ms=r[ck]["ttft_ms"],
                                          tpot_speedup_vs_A=r["A"]["tpot_ms"] / r[ck]["tpot_ms"],
                                          ttft_speedup_vs_A=r["A"]["ttft_ms"] / r[ck]["ttft_ms"]))
     finally:
-        hw.GENZ_COLLECTIVE_OVERHEAD_US = orig
+        hw.PKG_COLLECTIVE_OVERHEAD_US, hw.SWITCH_COLLECTIVE_OVERHEAD_US = orig
+        hw.COLLECTIVE_OVERHEAD_UNIFORM = False
     return pd.DataFrame(rows)
 
 

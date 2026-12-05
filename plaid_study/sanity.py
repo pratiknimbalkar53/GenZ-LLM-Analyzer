@@ -105,14 +105,15 @@ def main():
     D = 64 * 2**20            # 64 MiB AllReduce
     tA = collective_time("AR", D, 4, 1, A).time_s
     tC = collective_time("AR", D, 4, 1, C).time_s
-    O = hw.GENZ_COLLECTIVE_OVERHEAD_US * 1e-6
+    O = hw.SWITCH_COLLECTIVE_OVERHEAD_US * 1e-6       # NVLink-switch start-up
+    Op = hw.PKG_COLLECTIVE_OVERHEAD_US * 1e-6         # on-package start-up
     expA = O + 2 * 3 * 0.25e-6 + 2 * 3 / 4 * D / 1.5e12
-    expC = O + 2 * (50e-9 + (D / 4) / 2.5e12)
+    expC = Op + 2 * (50e-9 + (D / 4) / 2.5e12)
     check(close(tA, expA), f"4-GPU AR 64 MiB, NVLink: {tA*1e6:.1f} us (hand calc {expA*1e6:.1f})")
     check(close(tC, expC), f"4-GPU AR 64 MiB, Plaid K4 direct: {tC*1e6:.1f} us (hand calc {expC*1e6:.1f})")
-    shared = O + 2 * (50e-9 + 3 * (D / 4) / 2.5e12)
+    shared = Op + 2 * (50e-9 + 3 * (D / 4) / 2.5e12)
     say(f"  - if the 3 links shared ONE 2.5 TB/s interface it would be {shared*1e6:.1f} us; "
-        f"as a ring over 2.5 TB/s links {(O + 6*50e-9 + 1.5*D/2.5e12)*1e6:.1f} us. "
+        f"as a ring over 2.5 TB/s links {(Op + 6*50e-9 + 1.5*D/2.5e12)*1e6:.1f} us. "
         "The model uses neither (each peer has its own link).")
     check(abs(tA - tC) > 0, f"Bandwidth term: NVLink {2*3/4*D/1.5e12*1e6:.1f} us vs "
           f"K4 {2*(D/4)/2.5e12*1e6:.1f} us -> {2*3/4/1.5/(2/4/2.5):.1f}x faster on package")
@@ -123,14 +124,21 @@ def main():
     t8C = collective_time("AR", D, 8, 1, C)
     check(t8C.intra_time_s > 0 and t8C.inter_time_s > 0 and t8C.time_s < t8A,
           f"8-GPU AR uses both levels: intra {t8C.intra_time_s*1e6:.1f} us + inter "
-          f"{t8C.inter_time_s*1e6:.1f} us (+{O*1e6:.0f} us) = {t8C.time_s*1e6:.1f} us vs NVLink {t8A*1e6:.1f} us")
+          f"{t8C.inter_time_s*1e6:.1f} us (+{(Op+O)*1e6:.0f} us start-up) = {t8C.time_s*1e6:.1f} us vs NVLink {t8A*1e6:.1f} us")
+    check(close(t8C.overhead_s, Op + O) and close(collective_time("AR", D, 8, 1, A).overhead_s, O),
+          f"Start-up per level: 8-GPU AR on Plaid pays {(Op+O)*1e6:.0f} us (package + switch), "
+          f"on A {O*1e6:.0f} us; 4-GPU AR inside a package pays {Op*1e6:.0f} us")
+    a2a_mixed = collective_time("A2A", D, 8, 1, C).overhead_s
+    check(close(a2a_mixed, max(O, Op)), f"A2A spanning both levels runs them in parallel: "
+          f"pays max start-up = {a2a_mixed*1e6:.0f} us")
     t_ep_far = collective_time("A2A", D, 4, 4, C).time_s
     t_ep_A = collective_time("A2A", D, 4, 4, A).time_s
     check(close(t_ep_far, t_ep_A), "A2A whose peers are all in other packages is unchanged by Plaid")
     small = 16 * 1024
     say(f"  - small (16 KiB) 4-GPU AR: NVLink {collective_time('AR', small, 4, 1, A).time_s*1e6:.2f} us, "
         f"Plaid {collective_time('AR', small, 4, 1, C).time_s*1e6:.2f} us "
-        f"-- both dominated by GenZ's fixed {hw.GENZ_COLLECTIVE_OVERHEAD_US:.0f} us start-up overhead.")
+        f"-- both dominated by the fixed start-up ({O*1e6:.0f} us across the switch, "
+        f"{Op*1e6:.0f} us on the package).")
     say()
 
     # 5. Memory capacity ---------------------------------------------------

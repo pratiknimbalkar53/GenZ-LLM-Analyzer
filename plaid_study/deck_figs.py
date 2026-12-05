@@ -138,6 +138,12 @@ def advantage(df, bits="fp8", models=BRIEF):
     _save(fig, f"f3_advantage_{bits}")
 
 
+BAR_NAME = {"llama3.1-70b": "Llama\n70B", "llama3.1-405b": "Llama\n405B",
+            "deepseek-v3": "DS-V3", "qwen3-235b-a22b": "Qwen3\n235B", "kimi-k2": "Kimi\nK2",
+            "gpt-oss-120b": "gpt-oss\n120B", "glm-4.5": "GLM\n4.5",
+            "qwen3-coder-480b": "Qwen3\nCoder", "llama4-maverick": "Mav-\nerick"}
+
+
 def speedup_bars(df, bits="fp8"):
     imp = an.improvement_table(df)
     sub = imp[imp.bits == bits]
@@ -149,8 +155,10 @@ def speedup_bars(df, bits="fp8"):
             v = sub[f"{ck}_{key}"].values
             bars = ax.bar(x + (i - 1) * w, v, w * 0.9, color=COL[ck], label=LAB[ck])
         ax.axhline(1, color=INK_SUB, lw=1, ls=":")
-        ax.set_xticks(x); ax.set_xticklabels([an.SHORT[m] for m in sub.model], fontsize=14)
-        ax.set_ylim(0, 1.9); ax.grid(axis="x", visible=False)
+        ax.set_xticks(x); ax.set_xticklabels([BAR_NAME[m] for m in sub.model], fontsize=14)
+        ax.set_ylim(0, 1.1 * max(sub[f"{c}_{k}"].max() for c in "BCD"
+                                 for k in ("TPOT_speedup", "TTFT_speedup")))
+        ax.grid(axis="x", visible=False)
         ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:g}×"))
         ax.set_title(title)
     axes[0].set_ylabel(f"Speed-up vs A ({bits.upper()}, geomean)")

@@ -129,7 +129,11 @@
     32,
     72
   ],
-  "collective_overhead_us": 5.0,
+  "collective_overhead_us": {
+    "switch": 5.0,
+    "package": 1.0,
+    "genz_uniform_reference": 5.0
+  },
   "efficiency": {
     "compute": 1.0,
     "memory": 1.0,
