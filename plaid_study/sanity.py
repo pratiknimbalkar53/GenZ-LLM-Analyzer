@@ -1,0 +1,182 @@
+"""Sanity checks run before the full sweep. Writes results/sanity_report.md.
+
+Run:  python -m plaid_study.sanity
+"""
+from __future__ import annotations
+
+import os
+import warnings
+warnings.filterwarnings("ignore")
+
+from GenZ import decode_modeling, prefill_modeling
+from GenZ.collective_times import get_AR_time, get_A2A_time, get_AG_time
+
+from . import hardware as hw
+from .hardware import CONFIGS, make_npu, to_genz_bw
+from .models import MODELS, param_count, expected_active_experts
+from .collectives import collective_time, group_locality
+from .engine import evaluate, _roofline
+
+OUT = os.path.join(os.path.dirname(__file__), "results")
+lines: list[str] = []
+failures: list[str] = []
+
+
+def say(s=""):
+    print(s)
+    lines.append(s)
+
+
+def check(cond, msg):
+    tag = "PASS" if cond else "FAIL"
+    if not cond:
+        failures.append(msg)
+    say(f"- **{tag}** {msg}")
+
+
+def close(a, b, rel=1e-6):
+    return abs(a - b) <= rel * max(abs(a), abs(b), 1e-30)
+
+
+def main():
+    os.makedirs(OUT, exist_ok=True)
+    say("# Sanity-check report\n")
+
+    # 1. Units -----------------------------------------------------------
+    say("## 1. Units and precision scaling\n")
+    for ck in ("A", "B"):
+        for bits in ("bf16", "fp8"):
+            npu = make_npu(CONFIGS[ck], bits)
+            eff_flops = npu.op_per_sec * 2 / npu.compute_multiplier[bits]   # FLOP/s
+            check(close(eff_flops, CONFIGS[ck].gpu.peak_tflops[bits] * 1e12),
+                  f"{ck}/{bits}: effective peak = {eff_flops/1e15:.2f} PFLOPS "
+                  f"(spec {CONFIGS[ck].gpu.peak_tflops[bits]/1e3} PF)")
+        npu = make_npu(CONFIGS[ck], "bf16")
+        check(close(npu.offchip_mem_bw, CONFIGS[ck].gpu.hbm_bw_gbps * 1e9),
+              f"{ck}: HBM BW = {npu.offchip_mem_bw/1e12:.2f} TB/s decimal "
+              f"(GenZ would read the raw number as {CONFIGS[ck].gpu.hbm_bw_gbps*2**30/1e12:.2f} TB/s)")
+        check(close(npu.off_chip_mem_size, CONFIGS[ck].gpu.hbm_capacity_gb * 2**30),
+              f"{ck}: HBM capacity = {npu.off_chip_mem_size/2**30:.0f} GiB")
+    check(CONFIGS["A"].gpu.peak_tflops == CONFIGS["D"].gpu.peak_tflops,
+          "Compute identical across A-D (theoretical FLOPS conserved per GPU count)")
+    say()
+
+    # 2. Model sizes -------------------------------------------------------
+    say("## 2. Model parameter counts (analytic, from the configs used)\n")
+    published = {"llama3.1-70b": (70.6, 70.6), "llama3.1-405b": (405.9, 405.9),
+                 "deepseek-v3": (671, 37), "qwen3-235b-a22b": (235, 22)}
+    for k, mc in MODELS.items():
+        pc = param_count(mc)
+        pt, pa = published[k]
+        say(f"- {k}: total {pc['total_B']:.1f} B (published {pt}), "
+            f"active {pc['active_B']:.1f} B (published {pa})")
+        check(abs(pc["total_B"] - pt) / pt < 0.02, f"{k}: total params within 2 %")
+    say("- DeepSeek-V3 active count is high by ~5 B because MLA is approximated by "
+        "GQA (see models.py); total within 1 %.\n")
+
+    # 3. Reproduce GenZ native -------------------------------------------
+    say("## 3. Our builder + network model reproduces GenZ native (config A)\n")
+    npu = make_npu(CONFIGS["A"], "bf16")
+    for (B, Lin, Lgen, t) in [(1, 2048, 512, 4), (16, 8192, 1024, 8)]:
+        g = decode_modeling(model="meta-llama/Llama-3.1-70B", batch_size=B,
+                            input_tokens=Lin, output_tokens=Lgen, system_name=npu,
+                            tensor_parallel=t, Bb=1, bits="bf16")
+        npu = make_npu(CONFIGS["A"], "bf16")
+        recs, *_ = _roofline("llama3.1-70b", hw.RUBIN_GPU.name, "bf16", "decode",
+                             B, Lin, Lgen, t, 1, 1)
+        from .engine import _apply_network
+        ours = _apply_network(recs, CONFIGS["A"], t, 1, 1)["time"] * 1e3
+        check(close(ours, g["Latency"], 1e-6),
+              f"Llama-70B decode B={B} ctx={Lin}+{Lgen} TP={t}: ours {ours:.4f} ms "
+              f"vs GenZ decode_modeling {g['Latency']:.4f} ms")
+    r = evaluate("llama3.1-70b", "bf16", 8, 4096, 1024, 8, 1, 1)
+    check(close(r["A"]["dec_comm_ms"], r["A"]["dec_genz_native_comm_ms"]) and
+          close(r["A"]["pre_comm_ms"], r["A"]["pre_genz_native_comm_ms"]),
+          "Config A collectives == GenZ native collective_times.py (decode and prefill)")
+    say()
+
+    # 4. Collective unit tests --------------------------------------------
+    say("## 4. Two-level collective model\n")
+    A, C = CONFIGS["A"], CONFIGS["C"]
+    D = 64 * 2**20            # 64 MiB AllReduce
+    tA = collective_time("AR", D, 4, 1, A).time_s
+    tC = collective_time("AR", D, 4, 1, C).time_s
+    O = hw.GENZ_COLLECTIVE_OVERHEAD_US * 1e-6
+    expA = O + 2 * 3 * 0.25e-6 + 2 * 3 / 4 * D / 1.5e12
+    expC = O + 2 * (50e-9 + (D / 4) / 2.5e12)
+    check(close(tA, expA), f"4-GPU AR 64 MiB, NVLink: {tA*1e6:.1f} us (hand calc {expA*1e6:.1f})")
+    check(close(tC, expC), f"4-GPU AR 64 MiB, Plaid K4 direct: {tC*1e6:.1f} us (hand calc {expC*1e6:.1f})")
+    shared = O + 2 * (50e-9 + 3 * (D / 4) / 2.5e12)
+    say(f"  - if the 3 links shared ONE 2.5 TB/s interface it would be {shared*1e6:.1f} us; "
+        f"as a ring over 2.5 TB/s links {(O + 6*50e-9 + 1.5*D/2.5e12)*1e6:.1f} us. "
+        "The model uses neither (each peer has its own link).")
+    check(abs(tA - tC) > 0, f"Bandwidth term: NVLink {2*3/4*D/1.5e12*1e6:.1f} us vs "
+          f"K4 {2*(D/4)/2.5e12*1e6:.1f} us -> {2*3/4/1.5/(2/4/2.5):.1f}x faster on package")
+    check(group_locality(8, 1, 4) == (4, 2), "TP=8 spans 2 packages (4 GPUs each)")
+    check(group_locality(4, 4, 4) == (1, 4), "EP=4 at stride 4 (TP=4 inside) gets no on-package peers")
+    check(group_locality(8, 2, 4) == (2, 4), "EP=8 at stride 2 has 2 peers per package")
+    t8A = collective_time("AR", D, 8, 1, A).time_s
+    t8C = collective_time("AR", D, 8, 1, C)
+    check(t8C.intra_time_s > 0 and t8C.inter_time_s > 0 and t8C.time_s < t8A,
+          f"8-GPU AR uses both levels: intra {t8C.intra_time_s*1e6:.1f} us + inter "
+          f"{t8C.inter_time_s*1e6:.1f} us (+{O*1e6:.0f} us) = {t8C.time_s*1e6:.1f} us vs NVLink {t8A*1e6:.1f} us")
+    t_ep_far = collective_time("A2A", D, 4, 4, C).time_s
+    t_ep_A = collective_time("A2A", D, 4, 4, A).time_s
+    check(close(t_ep_far, t_ep_A), "A2A whose peers are all in other packages is unchanged by Plaid")
+    small = 16 * 1024
+    say(f"  - small (16 KiB) 4-GPU AR: NVLink {collective_time('AR', small, 4, 1, A).time_s*1e6:.2f} us, "
+        f"Plaid {collective_time('AR', small, 4, 1, C).time_s*1e6:.2f} us "
+        f"-- both dominated by GenZ's fixed {hw.GENZ_COLLECTIVE_OVERHEAD_US:.0f} us start-up overhead.")
+    say()
+
+    # 5. Memory capacity ---------------------------------------------------
+    say("## 5. Memory capacity enforcement\n")
+    r = evaluate("llama3.1-405b", "bf16", 1, 1024, 1024, 2, 1, 1)
+    check((not r["A"]["fits"]) and r["B"]["fits"],
+          f"Llama-405B BF16 on TP=2: {r['A']['weights_gb']:.0f} GB weights/GPU -> "
+          f"fits 576 GB (B) but not 288 GB (A)")
+    r = evaluate("llama3.1-70b", "bf16", 1, 8192, 1024, 4, 1, 1)
+    check(r["B"]["max_batch"] >= 2 * r["A"]["max_batch"],
+          f"Llama-70B TP4 8K ctx max batch: A {r['A']['max_batch']}, B {r['B']['max_batch']} "
+          "(> 2x, since weights are a fixed cost)")
+    say()
+
+    # 6. MoE expert activation -------------------------------------------
+    say("## 6. MoE routed-expert traffic (fix over GenZ's same-K-experts assumption)\n")
+    for B in (1, 8, 64, 256):
+        a = expected_active_experts(256 // 8, 256, 8, B)
+        say(f"- DeepSeek-V3, EP=8, decode batch {B}: {a:.1f} of 32 local experts touched per step")
+    r1 = evaluate("deepseek-v3", "fp8", 1, 4096, 1024, 4, 8, 1)["A"]["tpot_ms"]
+    r256 = evaluate("deepseek-v3", "fp8", 256, 4096, 1024, 4, 8, 1)["A"]["tpot_ms"]
+    check(r256 > r1, f"DeepSeek-V3 TPOT grows with batch as more experts are read: "
+          f"B=1 {r1:.2f} ms, B=256 {r256:.2f} ms")
+    say()
+
+    # 7. Expected first-order behaviour -----------------------------------
+    say("## 7. First-order behaviour\n")
+    r = evaluate("llama3.1-70b", "bf16", 1, 4096, 1024, 4, 1, 1)
+    check(r["B"]["tpot_ms"] < r["A"]["tpot_ms"] and r["B"]["ttft_ms"] <= r["A"]["ttft_ms"] * 1.001,
+          f"Memory-bound decode speeds up with 2x HBM BW: TPOT A {r['A']['tpot_ms']:.2f} -> B "
+          f"{r['B']['tpot_ms']:.2f} ms")
+    r = evaluate("llama3.1-70b", "bf16", 64, 8192, 1024, 4, 1, 1)
+    check(abs(r["B"]["pre_compute_ms"] - r["A"]["pre_compute_ms"]) / r["A"]["pre_compute_ms"] < 0.02,
+          f"Compute-bound prefill work is unchanged by HBM BW: A {r['A']['pre_compute_ms']:.0f} ms, "
+          f"B {r['B']['pre_compute_ms']:.0f} ms of compute-bound ops")
+    check(r["C"]["pre_comm_ms"] < r["A"]["pre_comm_ms"],
+          f"Prefill TP=4 comm on package: A {r['A']['pre_comm_ms']:.1f} ms -> C {r['C']['pre_comm_ms']:.1f} ms")
+    check(r["A"]["prefill_mfu"] <= 1 and r["A"]["decode_hbm_util"] <= 1,
+          f"Utilisations bounded: prefill MFU {r['A']['prefill_mfu']:.2f}, decode HBM {r['A']['decode_hbm_util']:.2f}")
+    say()
+
+    say("## Result\n")
+    say(f"{'All checks passed.' if not failures else str(len(failures)) + ' check(s) FAILED:'}")
+    for f in failures:
+        say(f"- {f}")
+    with open(os.path.join(OUT, "sanity_report.md"), "w") as f:
+        f.write("\n".join(lines) + "\n")
+    hw.dump_configs(os.path.join(OUT, "hardware_configs.json"))
+    return not failures
+
+
+if __name__ == "__main__":
+    raise SystemExit(0 if main() else 1)

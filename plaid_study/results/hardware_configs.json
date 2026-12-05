@@ -1,0 +1,144 @@
+{
+  "units": "decimal (1 TB/s = 1e12 B/s); bandwidth per direction unless noted",
+  "configs": {
+    "A": {
+      "key": "A",
+      "label": "A: Standard Rubin",
+      "gpu": {
+        "name": "Rubin_GPU",
+        "peak_tflops": {
+          "bf16": 4000.0,
+          "fp8": 17500.0
+        },
+        "hbm_capacity_gb": 288.0,
+        "hbm_bw_gbps": 19200.0,
+        "source": "User-specified study baseline (NVIDIA Vera Rubin NVL72 page; not re-verified from this environment - nvidia.com unreachable)."
+      },
+      "levels": [
+        {
+          "name": "NVLink6_switch",
+          "topology": "Switch",
+          "bw_per_dir_gbps": 1500.0,
+          "latency_us": 0.25,
+          "links_per_gpu": 1,
+          "group_size": null
+        }
+      ],
+      "description": "288 GB / 19.2 TB/s HBM, NVLink 6 switch only.",
+      "package_size": 1
+    },
+    "B": {
+      "key": "B",
+      "label": "B: 2x HBM",
+      "gpu": {
+        "name": "Plaid_Rubin_GPU",
+        "peak_tflops": {
+          "bf16": 4000.0,
+          "fp8": 17500.0
+        },
+        "hbm_capacity_gb": 576.0,
+        "hbm_bw_gbps": 38400.0,
+        "source": "Rubin_GPU with 2x HBM capacity and 2x HBM bandwidth (SPHBM4 via Plaid advanced packaging). Treated as ordinary local HBM."
+      },
+      "levels": [
+        {
+          "name": "NVLink6_switch",
+          "topology": "Switch",
+          "bw_per_dir_gbps": 1500.0,
+          "latency_us": 0.25,
+          "links_per_gpu": 1,
+          "group_size": null
+        }
+      ],
+      "description": "576 GB / 38.4 TB/s HBM, NVLink 6 switch only.",
+      "package_size": 1
+    },
+    "C": {
+      "key": "C",
+      "label": "C: Plaid interconnect",
+      "gpu": {
+        "name": "Rubin_GPU",
+        "peak_tflops": {
+          "bf16": 4000.0,
+          "fp8": 17500.0
+        },
+        "hbm_capacity_gb": 288.0,
+        "hbm_bw_gbps": 19200.0,
+        "source": "User-specified study baseline (NVIDIA Vera Rubin NVL72 page; not re-verified from this environment - nvidia.com unreachable)."
+      },
+      "levels": [
+        {
+          "name": "Plaid_K4_package",
+          "topology": "FullyConnected",
+          "bw_per_dir_gbps": 2500.0,
+          "latency_us": 0.05,
+          "links_per_gpu": 3,
+          "group_size": 4
+        },
+        {
+          "name": "NVLink6_switch",
+          "topology": "Switch",
+          "bw_per_dir_gbps": 1500.0,
+          "latency_us": 0.25,
+          "links_per_gpu": 1,
+          "group_size": null
+        }
+      ],
+      "description": "288 GB / 19.2 TB/s HBM, K4 package + NVLink 6 switch.",
+      "package_size": 4
+    },
+    "D": {
+      "key": "D",
+      "label": "D: Full Plaid",
+      "gpu": {
+        "name": "Plaid_Rubin_GPU",
+        "peak_tflops": {
+          "bf16": 4000.0,
+          "fp8": 17500.0
+        },
+        "hbm_capacity_gb": 576.0,
+        "hbm_bw_gbps": 38400.0,
+        "source": "Rubin_GPU with 2x HBM capacity and 2x HBM bandwidth (SPHBM4 via Plaid advanced packaging). Treated as ordinary local HBM."
+      },
+      "levels": [
+        {
+          "name": "Plaid_K4_package",
+          "topology": "FullyConnected",
+          "bw_per_dir_gbps": 2500.0,
+          "latency_us": 0.05,
+          "links_per_gpu": 3,
+          "group_size": 4
+        },
+        {
+          "name": "NVLink6_switch",
+          "topology": "Switch",
+          "bw_per_dir_gbps": 1500.0,
+          "latency_us": 0.25,
+          "links_per_gpu": 1,
+          "group_size": null
+        }
+      ],
+      "description": "576 GB / 38.4 TB/s HBM, K4 package + NVLink 6 switch.",
+      "package_size": 4
+    }
+  },
+  "gpu_counts": [
+    4,
+    8,
+    16,
+    32,
+    72
+  ],
+  "collective_overhead_us": 5.0,
+  "efficiency": {
+    "compute": 1.0,
+    "memory": 1.0,
+    "comm": 1.0
+  },
+  "derived": {
+    "Rubin NVLink6 per GPU bidirectional TB/s": 3.0,
+    "Plaid per-link bidirectional TB/s": 5.0,
+    "Plaid aggregate on-package per GPU bidirectional TB/s": 15.0,
+    "Plaid aggregate external NVLink per package bidirectional TB/s": 12.0
+  }
+}
