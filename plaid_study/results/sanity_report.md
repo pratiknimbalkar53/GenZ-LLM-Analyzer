@@ -22,7 +22,18 @@
 - **PASS** deepseek-v3: total params within 2 %
 - qwen3-235b-a22b: total 235.1 B (published 235), active 22.2 B (published 22)
 - **PASS** qwen3-235b-a22b: total params within 2 %
-- DeepSeek-V3 active count is high by ~5 B because MLA is approximated by GQA (see models.py); total within 1 %.
+- kimi-k2: total 1028.5 B (published 1040), active 35.0 B (published 32)
+- **PASS** kimi-k2: total params within 2 %
+- gpt-oss-120b: total 116.8 B (published 116.8), active 5.7 B (published 5.1)
+- **PASS** gpt-oss-120b: total params within 2 %
+- glm-4.5: total 352.8 B (published 355), active 33.6 B (published 32)
+- **PASS** glm-4.5: total params within 2 %
+- qwen3-coder-480b: total 480.2 B (published 480), active 35.5 B (published 35)
+- **PASS** qwen3-coder-480b: total params within 2 %
+- llama4-maverick: total 400.7 B (published 400), active 17.2 B (published 17)
+- **PASS** llama4-maverick: total params within 2 %
+- DeepSeek-V3 and Kimi K2 active counts are high by ~3-5 B because MLA is approximated by GQA (see models.py); totals within ~1 %.
+- gpt-oss-120b active count is high by ~0.6 B: published 5.1 B excludes the embedding table, which is counted here.
 
 ## 3. Our builder + network model reproduces GenZ native (config A)
 
@@ -56,7 +67,13 @@
 - DeepSeek-V3, EP=8, decode batch 256: 32.0 of 32 local experts touched per step
 - **PASS** DeepSeek-V3 TPOT grows with batch as more experts are read: B=1 2.95 ms, B=256 6.39 ms
 
-## 7. First-order behaviour
+## 7. Sliding-window / chunked attention
+
+- **PASS** gpt-oss-120b KV at 128K, TP4: 1.209 GB (hand calc 1.209; windowed layers hold only 128 tokens)
+- **PASS** Llama 4 Maverick KV at 128K, TP4xEP2: 0.956 GB (hand calc 0.956; 36 of 48 layers chunked to 8K)
+- **PASS** gpt-oss-120b TPOT still grows with context via its full-attention layers: 32K 0.86 ms, 128K 0.91 ms
+
+## 8. First-order behaviour
 
 - **PASS** Memory-bound decode speeds up with 2x HBM BW: TPOT A 2.88 -> B 1.97 ms
 - **PASS** Compute-bound prefill work is unchanged by HBM BW: A 4555 ms, B 4555 ms of compute-bound ops

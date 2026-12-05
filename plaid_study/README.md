@@ -15,7 +15,7 @@ The original GenZ source is untouched. Everything for this study lives in `plaid
 ```bash
 pip install -r requirements.txt && pip install -e .
 python -m plaid_study.sanity      # checks; writes results/sanity_report.md + hardware_configs.json
-python -m plaid_study.sweep       # ~3 min on 4 cores; writes results/raw/sweep_replica.csv.gz
+python -m plaid_study.sweep       # ~10 min on 4 cores; writes results/raw/sweep_replica.csv.gz
 python -m plaid_study.analysis    # tables (results/tables/*.csv) and plots (results/plots/*.png)
 ```
 
@@ -27,7 +27,7 @@ python -m plaid_study.analysis    # tables (results/tables/*.csv) and plots (res
 | `engine.py` | Evaluates one operating point on A–D using GenZ's operator roofline |
 | `sanity.py`, `sweep.py`, `analysis.py` | Checks, the parameter sweep, tables and plots |
 | `results/hardware_configs.json` | Machine-readable hardware configurations |
-| `results/raw/sweep_replica.csv.gz` | 101,760 raw result rows (one model replica × point × config) |
+| `results/raw/sweep_replica.csv.gz` | 289,920 raw result rows (one model replica × point × config) |
 | `results/tables/`, `results/plots/` | Derived tables (CSV) and figures (PNG) |
 
 ## The four configurations
@@ -147,15 +147,17 @@ Speed-ups are geometric means over every batch × context point that fits on con
 
 | vs. A | Time per output token | Time to first token | Best throughput at ≥50 tok/s/user (8K context, any parallelism) |
 |---|---|---|---|
-| **B: 2× HBM** | 21–74% faster | 0–2% | +41% to +124% |
-| **C: Plaid links** | 4–13% faster | 10–26% faster | +1% to +14% |
-| **D: Full Plaid** | 41–85% faster | 10–26% faster | +54% to +135% |
+| **B: 2× HBM** | 21–74% faster | 0–4% | +41% to +250% |
+| **C: Plaid links** | 4–15% faster | 10–41% faster | 0% to +14% |
+| **D: Full Plaid** | 41–85% faster | 10–47% faster | +54% to +264% |
+
+The ranges cover all nine models. The four brief models alone give the same results as before; the wider top ends come from the new models, explained in "What the added models show" below.
 
 ### 1. HBM bandwidth drives decode speed
 
 Generating tokens is memory-bound: every step re-reads the weights and KV cache. Decode compute utilisation is only 1–5% on every configuration.
 
-Doubling HBM bandwidth cuts the memory part of each step roughly in half. TPOT doesn't halve because communication time stays the same (plot `07`). The largest gains are on Llama 405B (+62–74%), where weight reads dominate.
+Doubling HBM bandwidth cuts the memory part of each step roughly in half. TPOT doesn't halve because communication time stays the same (plot `07a`). The largest gains are on Llama 405B (+62–74%), where weight reads dominate.
 
 The smallest gains are on Qwen3 (+21–29%). It is a sparse MoE with small experts and runs five collectives in each of its 94 layers, so communication is a bigger share of each step.
 
@@ -172,9 +174,9 @@ That roughly doubles rack throughput. In BF16, DeepSeek-V3 doesn't fit on 4 Rubi
 
 ### 3. The Plaid package helps prefill most
 
-Prefill sends large tensor-parallel AllReduces, which is where link bandwidth matters. With TP inside the package, those collectives run about 5× faster. TTFT improves 10–26%, and the communication part of prefill drops by up to 80%. Llama 70B FP8 at TP4 with batch 32 and 8K context goes from 347 ms to 70 ms of communication.
+Prefill sends large tensor-parallel AllReduces, which is where link bandwidth matters. With TP inside the package, those collectives run about 5× faster. TTFT improves 10–41%, and the communication part of prefill drops by up to 80%. Llama 70B FP8 at TP4 with batch 32 and 8K context goes from 347 ms to 70 ms of communication.
 
-Decode collectives are small. Their cost is mostly GenZ's fixed 5 µs per-collective start-up, and faster links can't remove that. So on its own, C improves TPOT by only 4–13%.
+Decode collectives are small. Their cost is mostly GenZ's fixed 5 µs per-collective start-up, and faster links can't remove that. So on its own, C improves TPOT by only 4–15%.
 
 ### 4. The package's value grows with model size and when TP spans packages
 
@@ -198,6 +200,18 @@ D is better than B or C alone at nearly every point. The two improvements remove
 - The package shrinks the communication part.
 
 Once memory time has been halved, the remaining communication time is a bigger share of the step, so removing it helps more.
+
+### What the added models show
+
+- **Kimi K2 shows the biggest capacity effect (BF16 best throughput: B +250%, D +264%).** Its BF16 weights are 2.06 TB.
+  - On A, the best qualifying layout is TP16, so the rack holds only 4 replicas and 8 GPUs sit idle.
+  - On B/D the model fits in 4 GPUs (514 GB of weights per GPU), so the rack holds 18 replicas.
+  - In FP8 the weights halve, the effect shrinks, and Kimi K2 behaves like DeepSeek-V3 (+113–115%).
+- **The Plaid package helps Llama 4 Maverick and GPT-OSS-120B prefill the most.** TTFT gains: Llama 4 Maverick C +29–41%, D +32–47%; GPT-OSS-120B C +20–26%, D +23–32%. Both have little compute per token (17 B and 5 B active) relative to their hidden-state AllReduces, so prefill is unusually communication-heavy.
+  - Llama 4 Maverick FP8, 32K-prompt prefill: NVLink communication drops from 20.7 ms to 7.4 ms (4.1 NVLink + 3.3 on-package), in a 46 ms step (plot `07b`).
+- **GPT-OSS-120B is the fastest model per user**: up to 3,600 tok/s/user on A and 7,200 on D in FP8. With 5 B active parameters, D doubles its peak per-user speed.
+- **Sliding-window attention multiplies capacity at long context.** GPT-OSS-120B (half its layers windowed to 128 tokens) and Llama 4 Maverick (3/4 of layers chunked to 8K) need far less KV cache at 128K. Llama 4 Maverick at batch 1 fits its full 1M-token context in every configuration.
+- **GLM-4.5 and Qwen3-Coder** behave like the other wide MoEs (DeepSeek-V3, Qwen3-235B): B gives +25–42% TPOT and D +44–58%. GLM-4.5's 92 layers make it the model most limited by the fixed per-collective overhead; its maximum per-user speed is the lowest of the MoEs (372 tok/s on A in BF16).
 
 ### 6. Sensitivity: fixed collective overhead (`sensitivity_collective_overhead.csv`)
 
