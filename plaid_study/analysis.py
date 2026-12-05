@@ -28,6 +28,11 @@ REF = {
     "llama3.1-405b": (4, 1, 2),
     "deepseek-v3": (4, 2, 1),
     "qwen3-235b-a22b": (4, 2, 1),
+    "kimi-k2": (4, 2, 3),            # 2 TB of BF16 weights: 24 GPUs leaves KV room on A
+    "gpt-oss-120b": (4, 1, 1),
+    "glm-4.5": (4, 2, 1),
+    "qwen3-coder-480b": (4, 2, 1),
+    "llama4-maverick": (4, 2, 1),
 }
 # TP spanning two packages, for the TP-placement comparison.
 REF_TP8 = {
@@ -35,6 +40,11 @@ REF_TP8 = {
     "llama3.1-405b": (8, 1, 1),
     "deepseek-v3": (8, 1, 1),
     "qwen3-235b-a22b": (8, 1, 1),
+    "kimi-k2": (8, 1, 3),
+    "gpt-oss-120b": (8, 1, 1),
+    "glm-4.5": (8, 1, 1),
+    "qwen3-coder-480b": (8, 1, 1),
+    "llama4-maverick": (8, 1, 1),
 }
 N_MAIN = 72
 CTX_MAIN = 8192
@@ -83,7 +93,9 @@ def strat(d, s):
 
 
 SHORT = {"llama3.1-70b": "Llama\n70B", "llama3.1-405b": "Llama\n405B",
-         "deepseek-v3": "DeepSeek\nV3", "qwen3-235b-a22b": "Qwen3\n235B"}
+         "deepseek-v3": "DeepSeek\nV3", "qwen3-235b-a22b": "Qwen3\n235B",
+         "kimi-k2": "Kimi\nK2", "gpt-oss-120b": "gpt-oss\n120B", "glm-4.5": "GLM\n4.5",
+         "qwen3-coder-480b": "Qwen3\nCoder", "llama4-maverick": "Llama4\nMaverick"}
 
 
 def _fmt_ctx(x):
@@ -98,17 +110,24 @@ def _direct_label(ax, x, y, ck):
                     color=TEXT, fontsize=8, va="center", fontweight="bold")
 
 
+NCOL = 3
+NROW = -(-len(MODELS) // NCOL)
+
+
 def _grid_fig(title):
-    fig, axes = plt.subplots(2, 2, figsize=(10, 7.2))
+    fig, axes = plt.subplots(NROW, NCOL, figsize=(13.5, 3.5 * NROW + 0.6))
     fig.suptitle(title, fontsize=11, fontweight="bold", color=TEXT, x=0.01, ha="left")
-    return fig, axes.ravel()
+    axes = axes.ravel()
+    for ax in axes[len(MODELS):]:
+        ax.set_visible(False)
+    return fig, axes
 
 
 def _legend(fig):
     h = [plt.Line2D([], [], color=COLORS[k], marker=MARKERS[k], ls=STYLES[k], label=LABELS[k])
          for k in "ABCD"]
     fig.legend(handles=h, loc="lower center", ncol=4, bbox_to_anchor=(0.5, 0.0))
-    fig.tight_layout(rect=(0, 0.05, 1, 0.96))
+    fig.tight_layout(rect=(0, 0.035, 1, 0.97))
 
 
 def _save(fig, name):
@@ -206,31 +225,35 @@ def fig_gpu_scaling(df, bits, tables):
     tables[f"gpu_scaling_{bits}"] = pd.DataFrame(rows)
 
 
+BREAKDOWN_PARTS = [("compute", "Compute-bound ops", "#6a4ce2"),
+                   ("memory", "Memory-bound ops", "#00b894"),
+                   ("comm_intra", "Comm: on-package", "#f2a600"),
+                   ("comm_inter", "Comm: NVLink", "#257de0"),
+                   ("comm_overhead", "Comm: fixed start-up", "#ec4647")]
+BREAKDOWN_POINTS = {"dec": (64, CTX_MAIN, "decode step (batch 64, %s ctx)" % _fmt_ctx(CTX_MAIN),
+                            "Decode step (ms)", "07a_runtime_breakdown_decode"),
+                    "pre": (1, 32768, "prefill (batch 1, 32K prompt)",
+                            "Prefill, one micro-batch (ms)", "07b_runtime_breakdown_prefill")}
+
+
 def fig_breakdown(df, bits, tables):
-    parts = [("compute", "Compute-bound ops", "#6a4ce2"),
-             ("memory", "Memory-bound ops", "#00b894"),
-             ("comm_intra", "Comm: on-package", "#f2a600"),
-             ("comm_inter", "Comm: NVLink", "#257de0"),
-             ("comm_overhead", "Comm: fixed start-up", "#ec4647")]
     d = df[df.bits == bits]
     rows = []
-    fig, axes = plt.subplots(2, 4, figsize=(13, 6.6))
-    fig.suptitle(f"Where the time goes  ·  {bits.upper()}, reference parallelism  ·  top: decode step "
-                 f"(batch 64, {_fmt_ctx(CTX_MAIN)} ctx)  ·  bottom: prefill (batch 1, 32K prompt)",
-                 fontsize=11, fontweight="bold", color=TEXT, x=0.01, ha="left")
-    for col, mk in enumerate(MODELS):
-        for row_i, (phase, B, L) in enumerate([("dec", 64, CTX_MAIN), ("pre", 1, 32768)]):
-            ax = axes[row_i, col]
+    for phase, (B, L, what, ylab, fname) in BREAKDOWN_POINTS.items():
+        fig, axes = plt.subplots(NROW, NCOL, figsize=(12, 3.1 * NROW + 0.6))
+        fig.suptitle(f"Where the time goes  ·  {bits.upper()}, reference parallelism  ·  {what}",
+                     fontsize=11, fontweight="bold", color=TEXT, x=0.01, ha="left")
+        axes = axes.ravel()
+        for ax in axes[len(MODELS):]:
+            ax.set_visible(False)
+        for i_m, (ax, mk) in enumerate(zip(axes, MODELS)):
             s = strat(d[(d.model == mk) & (d.batch == B) & (d.input_len == L)], REF[mk])
             bottom = np.zeros(4)
-            for key, lab, colr in parts:
+            for key, lab, colr in BREAKDOWN_PARTS:
                 vals = []
                 for ck in "ABCD":
                     r = s[s.config == ck].iloc[0]
-                    if key in ("compute", "memory"):
-                        v = r[f"{phase}_{key}_ms"]
-                    else:
-                        v = r[f"{phase}_{key}_ms"]
+                    v = r[f"{phase}_{key}_ms"]
                     vals.append(v)
                     rows.append(dict(model=mk, bits=bits, phase=phase, config=ck, part=key, ms=v,
                                      fits=r.fits))
@@ -240,14 +263,14 @@ def fig_breakdown(df, bits, tables):
             for i, tot in enumerate(bottom):
                 ax.text(i, tot, f"{tot:.1f}" if tot < 100 else f"{tot:.0f}", ha="center",
                         va="bottom", fontsize=7.5, color=TEXT)
-            ax.set_title(f"{MODEL_LABELS[mk]}" if row_i == 0 else "")
-            ax.set_ylabel(("Decode step (ms)" if phase == "dec" else "Prefill, one micro-batch (ms)")
-                          if col == 0 else "")
+            t, e, pp = REF[mk]
+            ax.set_title(f"{MODEL_LABELS[mk]}  (TP{t}·EP{e}·PP{pp})")
+            ax.set_ylabel(ylab if i_m % NCOL == 0 else "")
             ax.grid(axis="x", visible=False)
-    h, l = axes[0, 0].get_legend_handles_labels()
-    fig.legend(h, l, loc="lower center", ncol=5, bbox_to_anchor=(0.5, 0.0))
-    fig.tight_layout(rect=(0, 0.05, 1, 0.95))
-    _save(fig, f"07_runtime_breakdown_{bits}")
+        h, l = axes[0].get_legend_handles_labels()
+        fig.legend(h, l, loc="lower center", ncol=5, bbox_to_anchor=(0.5, 0.0))
+        fig.tight_layout(rect=(0, 0.035, 1, 0.97))
+        _save(fig, f"{fname}_{bits}")
     tables[f"breakdown_{bits}"] = pd.DataFrame(rows)
 
 
@@ -281,7 +304,7 @@ def improvement_table(df):
 
 
 def fig_improvement(imp):
-    fig, axes = plt.subplots(2, 3, figsize=(12, 6.4))
+    fig, axes = plt.subplots(3, 2, figsize=(15, 10.5))
     fig.suptitle(f"Improvement over A (Standard Rubin)  ·  {N_MAIN} GPUs", fontsize=11,
                  fontweight="bold", color=TEXT, x=0.01, ha="left")
     metrics = [("TPOT_speedup", "TPOT speed-up (geomean, ref. parallelism)", lambda v: (v - 1) * 100),
@@ -290,7 +313,7 @@ def fig_improvement(imp):
     for r, bits in enumerate(["bf16", "fp8"]):
         sub = imp[imp.bits == bits]
         for c, (key, title, f) in enumerate(metrics):
-            ax = axes[r, c]
+            ax = axes[c, r]
             x = np.arange(len(sub))
             w = 0.26
             for i, ck in enumerate("BCD"):
@@ -301,13 +324,14 @@ def fig_improvement(imp):
                         ax.text(b.get_x() + b.get_width() / 2, b.get_height(), f"{v:.0f}",
                                 ha="center", va="bottom", fontsize=6.5, color=TEXT)
             ax.set_xticks(x); ax.set_xticklabels([SHORT[m] for m in sub.model], fontsize=7.5)
+            ax.margins(y=0.12)
             ax.axhline(0, color=TEXT2, lw=0.8)
             ax.set_ylabel("% better than A")
             ax.set_title(f"{title}\n{bits.upper()}", fontsize=8.5)
             ax.grid(axis="x", visible=False)
     h, l = axes[0, 0].get_legend_handles_labels()
     fig.legend(h, l, loc="lower center", ncol=3, bbox_to_anchor=(0.5, 0.0))
-    fig.tight_layout(rect=(0, 0.05, 1, 0.95))
+    fig.tight_layout(rect=(0, 0.03, 1, 0.96))
     _save(fig, "08_relative_improvement")
 
 

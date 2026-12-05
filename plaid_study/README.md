@@ -23,7 +23,7 @@ python -m plaid_study.analysis    # tables (results/tables/*.csv) and plots (res
 |---|---|
 | `hardware.py` | Rubin and Plaid GPU specs, link levels, configurations A–D, unit conversions |
 | `collectives.py` | Two-level (package + NVLink switch) collective communication model |
-| `models.py` | Model configs and layer builders (MoE and DeepSeek fixes, see below) |
+| `models.py` | Model configs (9 models) and layer builders (MoE, DeepSeek and sliding-window handling, see below) |
 | `engine.py` | Evaluates one operating point on A–D using GenZ's operator roofline |
 | `sanity.py`, `sweep.py`, `analysis.py` | Checks, the parameter sweep, tables and plots |
 | `results/hardware_configs.json` | Machine-readable hardware configurations |
@@ -96,10 +96,28 @@ GenZ's operator-level roofline (`analysis_model`, `get_summary_table`) is used u
    - KV cache per token matches MLA exactly (576 values per layer).
    - Prefill attention FLOPs are within about 10%.
    - Weights are about 5 B parameters high (total 676 B vs 671 B).
-4. **Qwen3-235B-A22B.** Not in GenZ, so it was added from its published config (235.1 B total / 22.2 B active).
+4. **Models not in GenZ.** Qwen3-235B-A22B and the five additional models below were added from their published configs. Hugging Face was unreachable, so the configs were entered by hand and every one is checked against its published total parameter count (all within 1.1%, `sanity.py` §2).
 5. **Prefill logits.** Logits and the vocabulary AllGather are computed only for the last prompt token. GenZ computes them for every prompt token, which at 128K context is a ~34 GB AllGather per sequence.
 
+6. **Sliding-window and chunked attention.** Layers that only attend to the last W tokens hold only W tokens of KV cache and do only W keys of attention work per query. Both the roofline rows and the memory-capacity check (`max_batch`, `max_context`) account for this (`sanity.py` §7).
+
 The builder reproduces GenZ's own `decode_modeling` latency for Llama-70B to four decimal places.
+
+### Models
+
+The brief's four models, plus five more added so the study covers today's most-deployed open-weight frontier models:
+
+| Model | Total / active params | Why it's included | Modelling notes |
+|---|---|---|---|
+| Llama 3.1 70B | 70.6 B dense | Brief | GenZ built-in |
+| Llama 3.1 405B | 406 B dense | Brief | GenZ built-in |
+| DeepSeek-V3 | 671 B / 37 B MoE | Brief | MLA approximated (above) |
+| Qwen3-235B-A22B | 235 B / 22 B MoE | Brief | YaRN beyond 32K |
+| **Kimi K2** | 1.04 T / 32 B MoE | Largest open model; DeepSeek-V3 architecture scaled to 384 experts. In BF16 its weights alone (2 TB) nearly fill 8 Rubin GPUs, so it stresses capacity hardest. | Same MLA approximation as DeepSeek-V3; 64 heads, 1 dense layer |
+| **GPT-OSS-120B** | 117 B / 5.1 B MoE | OpenAI's open model; very sparse (4 of 128 experts), so decode is unusually communication- and overhead-heavy | Half the layers use a 128-token sliding window. Released with MXFP4 expert weights; evaluated here at BF16/FP8 like the others (MXFP4 is not modelled). Attention sinks ignored. |
+| **GLM-4.5** | 355 B / 32 B MoE | Leading Chinese agentic/coding model; 92 layers, the deepest here, so per-layer collective overhead matters most | 3 dense layers + 160 experts top-8 + shared expert; MTP head excluded |
+| **Qwen3-Coder-480B-A35B** | 480 B / 35 B MoE | Largest Qwen; coding agents run long contexts | 256K native context |
+| **Llama 4 Maverick** | 400 B / 17 B MoE | Meta's current open MoE | Alternating dense/MoE (top-1 + shared) layers. 3 of every 4 layers use 8K chunked attention, modelled as an 8K sliding window (an upper bound on its cost). |
 
 ### Metric definitions
 
@@ -120,10 +138,10 @@ Unless noted: 72 GPUs, 1K-token output. The "reference parallelism" keeps tensor
 
 | Model | Reference parallelism |
 |---|---|
-| Llama 70B | TP4 |
+| Llama 70B, GPT-OSS-120B | TP4 |
 | Llama 405B | TP4·PP2 |
-| DeepSeek-V3 | TP4·EP2 |
-| Qwen3 | TP4·EP2 |
+| DeepSeek-V3, Qwen3-235B, GLM-4.5, Qwen3-Coder, Llama 4 Maverick | TP4·EP2 |
+| Kimi K2 | TP4·EP2·PP3 (24 GPUs, so BF16 weights leave room for KV cache on A) |
 
 Speed-ups are geometric means over every batch × context point that fits on configuration A. Full numbers are in `results/tables/improvement_summary.csv`; see also plot `08`.
 
@@ -206,9 +224,12 @@ With unconstrained on-chip bandwidth:
 1. **ASTRA-sim is not used.** The two-level network is an explicit analytical model, documented above. Switch contention, congestion and link-level scheduling aren't simulated; the NVLink switch is assumed non-blocking, as the brief specifies.
 2. **No overlap between compute and communication.** All operators run in sequence (a GenZ assumption). This overstates communication's share and therefore slightly overstates C's benefit in prefill.
 3. **Fixed 5 µs collective overhead** is applied identically to A–D (see sensitivity 6).
-4. **Approximated DeepSeek-V3 attention.** MLA is approximated (see above). Per-GPU KV with TP is assumed to be split 2 ways, which sits between real TP-attention (fully replicated) and DP-attention.
+4. **Approximated MLA attention (DeepSeek-V3, Kimi K2).** MLA is approximated (see above). Per-GPU KV with TP is assumed to be split 2 ways, which sits between real TP-attention (fully replicated) and DP-attention.
+   - **GPT-OSS-120B** is evaluated at BF16/FP8, not its native MXFP4 expert weights, and its attention sinks are ignored.
+   - **Llama 4** chunked attention is modelled as a sliding window of the chunk size, which slightly overstates its attention cost.
+   - The MTP / speculative-decoding heads of DeepSeek-V3, Kimi K2 and GLM-4.5 are not modelled.
 5. **Idealised MoE routing.** Routing is uniform and perfectly balanced, with no expert load imbalance. EP All-to-All volumes follow GenZ's convention.
-6. **Long context limits.** Qwen3 beyond 32K assumes YaRN rope scaling. 128K input + 1K output slightly exceeds Llama's and Qwen's 128K maximum; these rows are flagged `exceeds_model_max_len`.
+6. **Long context limits.** Qwen3 beyond 32K assumes YaRN rope scaling. 128K input + 1K output slightly exceeds the 128K maximum of Llama 3.1, Qwen3-235B, Kimi K2, GPT-OSS and GLM-4.5; these rows are flagged `exceeds_model_max_len`.
 7. **"Best throughput" is capped by the swept batch range** (max 256 per replica). Every configuration's optimum sits at batch 256, so absolute best-throughput numbers would rise with larger batches. The A–D comparison at that cap is still like-for-like.
 8. **No memory headroom.** Nothing is reserved for activations or runtime buffers. Maximum batch and context are therefore optimistic by the same margin for all configurations.
 9. **No serving-system effects.** There is no scheduler, continuous batching or chunked prefill. Each point is one static batch.

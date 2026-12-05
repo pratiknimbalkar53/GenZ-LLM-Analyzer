@@ -68,18 +68,112 @@ DEEPSEEK_V3 = ModelConfig(
     vocab_size=129280, max_model_len=163840, hidden_act="silu",
 )
 
+# ---- Additional models (configs entered by hand from the published HF
+# config.json files; huggingface.co is unreachable here, so every config is
+# cross-checked against its published total/active parameter count in
+# sanity.py). Two extra attributes are used by the builder below:
+#   dense_ffn_layers : number of layers with a dense FFN (rest are MoE)
+#   window_layers / window_size : layers whose attention only sees the last
+#       `window_size` tokens (sliding-window or chunked-local attention).
+
+# Kimi K2 (moonshotai/Kimi-K2-Instruct): DeepSeek-V3 architecture scaled to
+# 384 experts, 64 heads, 1 dense layer. 1.04T total / 32B active. MLA is
+# approximated exactly as for DeepSeek-V3 (2 KV heads x 144 -> 576 elem/token).
+KIMI_K2 = ModelConfig(
+    model="moonshotai/Kimi-K2-Instruct",
+    hidden_size=7168, num_attention_heads=64, num_key_value_heads=2, head_dim=144,
+    num_decoder_layers=61, num_ffi=2,
+    intermediate_size=18432, moe_intermediate_size=2048,
+    num_experts=384, expert_top_k=8,
+    n_shared_experts=1, shared_expert_intermediate_size=2048,
+    first_k_dense_replace=1,
+    vocab_size=163840, max_model_len=131072, hidden_act="silu",
+)
+
+# GPT-OSS-120B (openai/gpt-oss-120b): 36 layers alternating 128-token sliding
+# window and full attention, 128 experts top-4, GQA 64/8, head_dim 64.
+# 116.8B total / 5.1B active. Released with MXFP4 expert weights; here it is
+# evaluated at the study precisions (BF16 / FP8) like every other model.
+# Attention sinks and biases are ignored (negligible cost).
+GPT_OSS_120B = ModelConfig(
+    model="openai/gpt-oss-120b",
+    hidden_size=2880, num_attention_heads=64, num_key_value_heads=8, head_dim=64,
+    num_decoder_layers=36, num_ffi=2,
+    intermediate_size=2880, moe_intermediate_size=2880,
+    num_experts=128, expert_top_k=4,
+    vocab_size=201088, max_model_len=131072, hidden_act="silu",
+)
+GPT_OSS_120B.window_layers, GPT_OSS_120B.window_size = 18, 128
+
+# GLM-4.5 (zai-org/GLM-4.5): 92 layers (first 3 dense), 160 experts top-8 +
+# 1 shared, GQA 96/8. 355B total / 32B active (MTP layer excluded).
+GLM_45 = ModelConfig(
+    model="zai-org/GLM-4.5",
+    hidden_size=5120, num_attention_heads=96, num_key_value_heads=8, head_dim=128,
+    num_decoder_layers=92, num_ffi=2,
+    intermediate_size=12288, moe_intermediate_size=1536,
+    num_experts=160, expert_top_k=8,
+    n_shared_experts=1, shared_expert_intermediate_size=1536,
+    first_k_dense_replace=3,
+    vocab_size=151552, max_model_len=131072, hidden_act="silu",
+)
+
+# Qwen3-Coder-480B-A35B: 62 layers, 160 experts top-8, GQA 96/8.
+# 480B total / 35B active, 256K native context.
+QWEN3_CODER_480B = ModelConfig(
+    model="Qwen/Qwen3-Coder-480B-A35B-Instruct",
+    hidden_size=6144, num_attention_heads=96, num_key_value_heads=8, head_dim=128,
+    num_decoder_layers=62, num_ffi=2,
+    intermediate_size=2560, moe_intermediate_size=2560,
+    num_experts=160, expert_top_k=8,
+    vocab_size=151936, max_model_len=262144, hidden_act="silu",
+)
+
+# Llama 4 Maverick (17B-128E): 48 layers alternating dense FFN (16384) and MoE
+# (128 experts top-1 + 1 shared, 8192 wide); GQA 40/8. 3 of every 4 layers use
+# chunked local attention (8192-token chunks), modelled as an 8192-token
+# window (upper bound: a token sees 1..8192 earlier tokens of its chunk).
+# 400B total / 17B active.
+LLAMA4_MAVERICK = ModelConfig(
+    model="meta-llama/Llama-4-Maverick-17B-128E",
+    hidden_size=5120, num_attention_heads=40, num_key_value_heads=8, head_dim=128,
+    num_decoder_layers=48, num_ffi=2,
+    intermediate_size=16384, moe_intermediate_size=8192,
+    num_experts=128, expert_top_k=1,
+    n_shared_experts=1, shared_expert_intermediate_size=8192,
+    vocab_size=202048, max_model_len=1048576, hidden_act="silu",
+)
+LLAMA4_MAVERICK.dense_ffn_layers = 24
+LLAMA4_MAVERICK.window_layers, LLAMA4_MAVERICK.window_size = 36, 8192
+
 MODELS = {
     "llama3.1-70b": get_configs("meta-llama/Llama-3.1-70B"),
     "llama3.1-405b": get_configs("meta-llama/Llama-3.1-405B"),
     "deepseek-v3": DEEPSEEK_V3,
     "qwen3-235b-a22b": QWEN3_235B,
+    "kimi-k2": KIMI_K2,
+    "gpt-oss-120b": GPT_OSS_120B,
+    "glm-4.5": GLM_45,
+    "qwen3-coder-480b": QWEN3_CODER_480B,
+    "llama4-maverick": LLAMA4_MAVERICK,
 }
 MODEL_LABELS = {
     "llama3.1-70b": "Llama 3.1 70B",
     "llama3.1-405b": "Llama 3.1 405B",
     "deepseek-v3": "DeepSeek-V3",
     "qwen3-235b-a22b": "Qwen3-235B-A22B",
+    "kimi-k2": "Kimi K2",
+    "gpt-oss-120b": "GPT-OSS-120B",
+    "glm-4.5": "GLM-4.5",
+    "qwen3-coder-480b": "Qwen3-Coder-480B",
+    "llama4-maverick": "Llama 4 Maverick",
 }
+
+
+def n_dense_ffn(mc: ModelConfig) -> int:
+    if mc.num_experts == 1:
+        return mc.num_decoder_layers
+    return getattr(mc, "dense_ffn_layers", None) or (mc.first_k_dense_replace or 0)
 
 
 def param_count(mc: ModelConfig) -> dict:
@@ -92,7 +186,7 @@ def param_count(mc: ModelConfig) -> dict:
         ffn = mc.num_ffi * D * mc.intermediate_size + D * mc.intermediate_size
         tot = L * (attn + ffn) + emb
         return {"total_B": tot / 1e9, "active_B": tot / 1e9}
-    nd = mc.first_k_dense_replace or 0
+    nd = n_dense_ffn(mc)
     dense = (mc.num_ffi + 1) * D * mc.intermediate_size
     expert = (mc.num_ffi + 1) * D * mc.moe_intermediate_size
     shared = mc.n_shared_experts * (mc.num_ffi + 1) * D * mc.shared_expert_intermediate_size
@@ -187,26 +281,46 @@ def build_rows(mc: ModelConfig, phase: str, B: int, Lin: int, Lgen: int,
     pc = ParallelismConfig(tensor_parallel=t, expert_parallel=e)
     out = []
     info = {}
+    L = mc.num_decoder_layers
+    W = getattr(mc, "window_size", None)
+    n_win = getattr(mc, "window_layers", 0) if W else 0
+
+    def attn_rows(window=None):
+        if phase == "prefill":
+            rows = [list(r) for r in mha_flash_attention_prefill(mc, pc, Lin)]
+            if window and window < Lin:
+                for r in rows:          # each query sees at most `window` keys
+                    if r[0] in ("Logit", "Attend"):
+                        r[3] = min(r[3], window)
+        else:
+            if window:                  # KV cache holds only the last `window` tokens
+                rows = mha_flash_attention_decode(mc, pc, min(Lin + Lgen, window), 0)
+            else:
+                rows = mha_flash_attention_decode(mc, pc, Lin, Lgen)
+        return [(r, None) for r in rows]
+
     if phase == "prefill":
         out += [(r, None) for r in input_embedding(mc, pc, Lin)]
-        attn = [(r, None) for r in mha_flash_attention_prefill(mc, pc, Lin)]
         L_step = Lin
     else:
-        attn = [(r, None) for r in mha_flash_attention_decode(mc, pc, Lin, Lgen)]
         L_step = 1
 
-    if mc.num_experts == 1:
-        blocks = [(mc.num_decoder_layers, _dense_ffn(mc, t, phase, L_step, mc.intermediate_size))]
-    else:
-        nd = mc.first_k_dense_replace or 0
+    # Latency is a sum over operators, so attention and FFN blocks can be
+    # repeated independently (needed for interleaved layer patterns).
+    blocks = []
+    if L - n_win:
+        blocks.append((L - n_win, attn_rows()))
+    if n_win:
+        blocks.append((n_win, attn_rows(W)))
+    nd = n_dense_ffn(mc)
+    if nd:
+        blocks.append((nd, _dense_ffn(mc, t, phase, L_step, mc.intermediate_size)))
+    if L - nd:
         moe_rows, info = _moe_ffn(mc, t, e, phase, B, L_step)
-        blocks = []
-        if nd:
-            blocks.append((nd, _dense_ffn(mc, t, phase, L_step, mc.intermediate_size)))
-        blocks.append((mc.num_decoder_layers - nd, moe_rows))
+        blocks.append((L - nd, moe_rows))
 
-    for n_layers, ffn in blocks:
-        out += [_rep(n_layers)] + attn + ffn + [_endrep(n_layers)]
+    for n_layers, rows in blocks:
+        out += [_rep(n_layers)] + rows + [_endrep(n_layers)]
 
     if pp > 1:
         out += [_rep(pp - 1),

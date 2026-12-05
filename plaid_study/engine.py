@@ -151,6 +151,17 @@ def _apply_network(recs, cfg, t, e, pp):
     return tot
 
 
+def _kv_layers(mc):
+    W = getattr(mc, "window_size", None)
+    n_win = getattr(mc, "window_layers", 0) if W else 0
+    return mc.num_decoder_layers - n_win, n_win, (W or 0)
+
+
+def _kv_tokens(ctx, n_full, n_win, W):
+    """Layer-tokens of KV cache held for one sequence at context `ctx`."""
+    return n_full * ctx + n_win * min(ctx, W)
+
+
 def evaluate(model_key, bits, B, Lin, Lout, t, e, pp, n_gpus=None,
              configs=("A", "B", "C", "D")):
     """Return {config_key: metrics} for one operating point.
@@ -187,15 +198,31 @@ def evaluate(model_key, bits, B, Lin, Lout, t, e, pp, n_gpus=None,
         busy = min(1.0, m / pp)
 
         # --- memory (per GPU) ---------------------------------------------
+        # KV per sequence = k * (n_full * ctx + n_win * min(ctx, W)), where k is
+        # the per-GPU KV bytes per token per layer (all layers share the same
+        # KV width in every model here). Without windowed layers this reduces
+        # to KV linear in context.
         ctx_mid = Lin + Lgen_mid
-        kv_tok_seq = kv_mid / ub / ctx_mid            # per GPU-shard, all stages
+        n_full, n_win, W = _kv_layers(mc)
+        k = kv_mid / ub / _kv_tokens(ctx_mid, n_full, n_win, W)
         weights_pg = max(w_pre, w_dec) / pp
-        kv_pg = kv_tok_seq * B * (Lin + Lout) / pp
+        kv_seq = k * _kv_tokens(Lin + Lout, n_full, n_win, W) / pp
+        kv_pg = kv_seq * B
         cap = cfg.gpu.hbm_capacity_gb * GIB
         fits = weights_pg + kv_pg <= cap
         free = cap - weights_pg
-        max_batch = int(free // (kv_tok_seq * (Lin + Lout) / pp)) if free > 0 else 0
-        max_ctx = int(free // (kv_tok_seq / pp)) - Lout if free > 0 else 0
+        max_batch = int(free // kv_seq) if free > 0 else 0
+        if free > 0:
+            tok_budget = free * pp / k                 # layer-tokens that fit
+            if n_full == 0:
+                c = mc.max_model_len if tok_budget >= n_win * W else tok_budget / n_win
+            elif tok_budget >= (n_full + n_win) * W:
+                c = (tok_budget - n_win * W) / n_full
+            else:
+                c = tok_budget / (n_full + n_win)
+            max_ctx = int(c) - Lout
+        else:
+            max_ctx = 0
         max_ctx = max(0, min(max_ctx, mc.max_model_len))
 
         out[ck] = dict(

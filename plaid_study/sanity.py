@@ -64,15 +64,19 @@ def main():
     # 2. Model sizes -------------------------------------------------------
     say("## 2. Model parameter counts (analytic, from the configs used)\n")
     published = {"llama3.1-70b": (70.6, 70.6), "llama3.1-405b": (405.9, 405.9),
-                 "deepseek-v3": (671, 37), "qwen3-235b-a22b": (235, 22)}
+                 "deepseek-v3": (671, 37), "qwen3-235b-a22b": (235, 22),
+                 "kimi-k2": (1040, 32), "gpt-oss-120b": (116.8, 5.1), "glm-4.5": (355, 32),
+                 "qwen3-coder-480b": (480, 35), "llama4-maverick": (400, 17)}
     for k, mc in MODELS.items():
         pc = param_count(mc)
         pt, pa = published[k]
         say(f"- {k}: total {pc['total_B']:.1f} B (published {pt}), "
             f"active {pc['active_B']:.1f} B (published {pa})")
         check(abs(pc["total_B"] - pt) / pt < 0.02, f"{k}: total params within 2 %")
-    say("- DeepSeek-V3 active count is high by ~5 B because MLA is approximated by "
-        "GQA (see models.py); total within 1 %.\n")
+    say("- DeepSeek-V3 and Kimi K2 active counts are high by ~3-5 B because MLA is "
+        "approximated by GQA (see models.py); totals within ~1 %.")
+    say("- gpt-oss-120b active count is high by ~0.6 B: published 5.1 B excludes the "
+        "embedding table, which is counted here.\n")
 
     # 3. Reproduce GenZ native -------------------------------------------
     say("## 3. Our builder + network model reproduces GenZ native (config A)\n")
@@ -153,7 +157,25 @@ def main():
     say()
 
     # 7. Expected first-order behaviour -----------------------------------
-    say("## 7. First-order behaviour\n")
+    say("## 7. Sliding-window / chunked attention\n")
+    r = evaluate("gpt-oss-120b", "bf16", 1, 131072 - 1024, 1024, 4, 1, 1)["A"]
+    # 36 layers, half windowed to 128 tokens; per GPU (TP4): 2 KV heads x 64 x 2 (K,V) x 2 B
+    exp = (18 * 131072 + 18 * 128) * 2 * 64 * 2 * 2 / 1e9
+    check(close(r["kv_gb"], exp, 1e-3),
+          f"gpt-oss-120b KV at 128K, TP4: {r['kv_gb']:.3f} GB (hand calc {exp:.3f}; "
+          "windowed layers hold only 128 tokens)")
+    r = evaluate("llama4-maverick", "bf16", 1, 131072 - 1024, 1024, 4, 2, 1)["A"]
+    exp = (12 * 131072 + 36 * 8192) * 1 * 128 * 2 * 2 / 1e9
+    check(close(r["kv_gb"], exp, 1e-3),
+          f"Llama 4 Maverick KV at 128K, TP4xEP2: {r['kv_gb']:.3f} GB (hand calc {exp:.3f}; "
+          "36 of 48 layers chunked to 8K)")
+    a = evaluate("gpt-oss-120b", "bf16", 1, 32768, 1024, 4, 1, 1)["A"]["tpot_ms"]
+    b = evaluate("gpt-oss-120b", "bf16", 1, 131072 - 1024, 1024, 4, 1, 1)["A"]["tpot_ms"]
+    check(b > a, f"gpt-oss-120b TPOT still grows with context via its full-attention layers: "
+          f"32K {a:.2f} ms, 128K {b:.2f} ms")
+    say()
+
+    say("## 8. First-order behaviour\n")
     r = evaluate("llama3.1-70b", "bf16", 1, 4096, 1024, 4, 1, 1)
     check(r["B"]["tpot_ms"] < r["A"]["tpot_ms"] and r["B"]["ttft_ms"] <= r["A"]["ttft_ms"] * 1.001,
           f"Memory-bound decode speeds up with 2x HBM BW: TPOT A {r['A']['tpot_ms']:.2f} -> B "
