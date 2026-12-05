@@ -143,54 +143,96 @@ Unless noted: 72 GPUs, 1K-token output. The "reference parallelism" keeps tensor
 | DeepSeek-V3, Qwen3-235B, GLM-4.5, Qwen3-Coder, Llama 4 Maverick | TP4·EP2 |
 | Kimi K2 | TP4·EP2·PP3 (24 GPUs, so BF16 weights leave room for KV cache on A) |
 
-Speed-ups are geometric means over every batch × context point that fits on configuration A. Full numbers are in `results/tables/improvement_summary.csv`; see also plot `08`.
+All improvements are given as **× vs A** (A = 1.0×): "1.5× faster" means the time is A's time ÷ 1.5, and "2× throughput" means twice as many tokens/s. Latency speed-ups are geometric means over every batch × context point that fits on configuration A. Full numbers are in `results/tables/improvement_summary.csv` and `slo_tiers.csv`; see also plots `08` and `09`.
 
-| vs. A | Time per output token | Time to first token | Best throughput at ≥50 tok/s/user (8K context, any parallelism) |
-|---|---|---|---|
-| **B: 2× HBM** | 21–74% faster | 0–4% | +41% to +250% |
-| **C: Plaid links** | 4–15% faster | 10–41% faster | 0% to +14% |
-| **D: Full Plaid** | 41–85% faster | 10–47% faster | +54% to +264% |
+### Interactivity targets (tokens/s per user)
 
-The ranges cover all nine models. The four brief models alone give the same results as before; the wider top ends come from the new models, explained in "What the added models show" below.
+"Best throughput" is only meaningful at a stated per-user speed. Any system can raise its total tokens/s by batching more users and making each one wait longer. Current industry practice, as of late 2026:
+
+| Source | Per-user speed it uses | TPOT equivalent |
+|---|---|---|
+| MLPerf Inference, Llama 2 70B *interactive* | ≥ 25 tok/s (40 ms TPOT limit) | 40 ms |
+| MLPerf Inference, Llama 3.1 405B *interactive* (as reported by NVIDIA) | ≈ 12.5 tok/s (80 ms TPOT limit) | 80 ms |
+| SemiAnalysis InferenceMAX v1 headline (Blackwell vs H200, 2025) | 50 tok/s | 20 ms |
+| NVIDIA cost-per-token comparison, GB200 NVL72 vs H200 | ≈ 75 tok/s | 13 ms |
+| NVIDIA EAGLE speculative-decoding results; InferenceX GB300 frontier points (GLM-5 ~88, GB300 ~116) | ≈ 100 tok/s | 10 ms |
+| InferenceMAX "most practical" range for GPT-OSS-120B | 150–200 tok/s | 5–7 ms |
+| Vera Rubin NVL72 agentic (AgentX) comparisons, 2026 (vendor / preview data) | 160–200+ tok/s | 5–6 ms |
+
+MLPerf's limits are loose pass/fail floors, not operating targets. Chat services sit around 50 tok/s per user. Reasoning and agentic workloads generate thousands of hidden tokens per answer, so the industry has moved to about **100 tok/s/user**, with Rubin-generation agentic-coding comparisons at 150–200+.
+
+**This study therefore uses three tiers:**
+- **50 tok/s/user**: chat floor.
+- **100 tok/s/user**: primary target, reasoning and agentic serving. Every "best throughput" number below uses this unless noted.
+- **200 tok/s/user**: premium agentic coding.
+
+Sources: MLCommons/NVIDIA MLPerf posts, SemiAnalysis InferenceMAX/InferenceX, NVIDIA technical blogs (searched December 2026; NVIDIA and SemiAnalysis pages could not be fetched directly from this environment, so figures are from search summaries).
+
+Plot `09` shows the advantage over A continuously from 25 to 3,200 tok/s/user.
+
+**Caveat:** the industry's 100–200 tok/s/user figures are usually reached *with* speculative decoding or multi-token prediction, which GenZ doesn't model. Here every tier is plain one-token-per-step decode, so the 200 tier is a harder bar than it is in production.
+
+### Summary
+
+| vs. A | Time per output token | Time to first token | Best throughput at ≥50 tok/s/user | **at ≥100 tok/s/user** | at ≥200 tok/s/user |
+|---|---|---|---|---|---|
+| **B: 2× HBM** | 1.21–1.74× faster | 1.00–1.04× | 1.4–3.5× | **1.9–4.4×** | 2.0–8.5× |
+| **C: Plaid links** | 1.04–1.15× faster | 1.10–1.41× faster | 1.00–1.14× | **1.00–1.88×** | 1.0–4.1× |
+| **D: Full Plaid** | 1.41–1.85× faster | 1.10–1.47× faster | 1.5–3.6× | **1.9–4.9×** | 2.0–14× |
+
+Ranges cover all nine models in both BF16 and FP8, at 72 GPUs with 8K context.
+
+**The faster the per-user target, the bigger Plaid's advantage.** A must shrink its batch to keep each user fast, while D can keep large batches at the same speed. Near the top of A's speed range the ratio grows very large: Llama 405B FP8 reaches 200 tok/s/user on A only at batch 32 (19K tok/s for the rack), against 276K tok/s on D, which is 14×. Llama 405B in BF16 can't reach 200 tok/s/user on A at all (A tops out at 171), while D reaches 348.
+
+**Plot `09` is jagged at high targets.** The sweep's batch and parallelism grid is discrete, and the best layout switches abruptly near each configuration's ceiling.
 
 ### 1. HBM bandwidth drives decode speed
 
 Generating tokens is memory-bound: every step re-reads the weights and KV cache. Decode compute utilisation is only 1–5% on every configuration.
 
-Doubling HBM bandwidth cuts the memory part of each step roughly in half. TPOT doesn't halve because communication time stays the same (plot `07a`). The largest gains are on Llama 405B (+62–74%), where weight reads dominate.
+Doubling HBM bandwidth cuts the memory part of each step roughly in half. TPOT doesn't halve because communication time stays the same (plot `07a`). The largest gains are on Llama 405B (1.62–1.74× faster), where weight reads dominate.
 
-The smallest gains are on Qwen3 (+21–29%). It is a sparse MoE with small experts and runs five collectives in each of its 94 layers, so communication is a bigger share of each step.
+The smallest gains are on Qwen3-235B (1.21–1.29×). It is a sparse MoE with small experts and runs five collectives in each of its 94 layers, so communication is a bigger share of each step.
 
 ### 2. HBM capacity drives throughput
 
 At the same parallelism, 576 GB lets each replica hold 2.1–3.2× more concurrent sequences. For example, Llama 70B at TP4 with 8K context goes from 362 to 772 sequences (`capacity.csv`).
 
-When the parallelism can also change, the extra capacity lets the model run on fewer GPUs per replica, so the rack holds more replicas:
+When the parallelism can also change, the extra capacity lets the model run on fewer GPUs per replica, so the rack holds more replicas. At 100 tok/s/user in FP8 (`slo_tiers.csv`):
 
-- Llama 70B FP8 runs at TP1 instead of TP2.
-- DeepSeek-V3 runs at TP2 instead of TP4.
+| Model | Layout on A | Layout on D |
+|---|---|---|
+| Llama 70B | TP4 (18 replicas) | TP1 (72 replicas) |
+| DeepSeek-V3, Kimi K2, GLM-4.5, Qwen3-Coder | TP8 (9 replicas) | TP4 (18 replicas) |
+| Qwen3-235B, Llama 4 Maverick | TP4 | TP2 |
 
-That roughly doubles rack throughput. In BF16, DeepSeek-V3 doesn't fit on 4 Rubin GPUs at all, but does fit on 4 Plaid GPUs (plot `06`).
+That roughly doubles rack throughput or more. In BF16, DeepSeek-V3 doesn't fit on 4 Rubin GPUs at all, but does fit on 4 Plaid GPUs (plot `06`).
 
 ### 3. The Plaid package helps prefill most
 
-Prefill sends large tensor-parallel AllReduces, which is where link bandwidth matters. With TP inside the package, those collectives run about 5× faster. TTFT improves 10–41%, and the communication part of prefill drops by up to 80%. Llama 70B FP8 at TP4 with batch 32 and 8K context goes from 347 ms to 70 ms of communication.
+Prefill sends large tensor-parallel AllReduces, which is where link bandwidth matters. With TP inside the package, those collectives run about 5× faster.
+- TTFT improves 1.10–1.41×.
+- The communication part of prefill shrinks by up to 5×. Llama 70B FP8 at TP4, batch 32, 8K context goes from 347 ms to 70 ms of communication.
 
-Decode collectives are small. Their cost is mostly GenZ's fixed 5 µs per-collective start-up, and faster links can't remove that. So on its own, C improves TPOT by only 4–15%.
+Decode collectives are small. Their cost is mostly GenZ's fixed 5 µs per-collective start-up, and faster links can't remove that. So on its own, C makes TPOT only 1.04–1.15× faster.
 
 ### 4. The package's value grows with model size and when TP spans packages
 
-At TP8, across two packages, the hierarchical AllReduce still keeps most of the traffic on-package (`tp_placement.csv`). The gain over A is larger than at TP4:
+At TP8, across two packages, the hierarchical AllReduce still keeps most of the traffic on-package (`tp_placement.csv`). C's gain over A is larger than at TP4 (FP8, batch 32, 8K context):
 
-- Llama 405B FP8, batch 32, 8K context: TTFT −27%, TPOT −15% (vs −17% / −5% at TP4).
-- Qwen3 FP8 at TP8: TTFT −33%, TPOT −20%.
+| Model | Placement | TTFT, C vs A | TPOT, C vs A |
+|---|---|---|---|
+| Llama 405B | TP4 | 1.21× | 1.06× |
+| Llama 405B | TP8 | 1.37× | 1.18× |
+| Qwen3-235B | TP4 | 1.19× | 1.13× |
+| Qwen3-235B | TP8 | 1.50× | 1.25× |
 
-Across all parallelism choices at 8K context, D raises the maximum per-user speed. The fastest point uses wide TP (TP16–32 on D vs TP8–16 on A), which only pays off once the package makes those collectives cheaper:
+Across all parallelism choices at 8K context, D raises the maximum per-user speed by 1.4–2.0× (`improvement_summary.csv`, `*_max_tok_s_user`). The fastest point uses wide TP (TP16–32 on D vs TP8–16 on A), which only pays off once the package makes those collectives cheaper:
 
 | Model (BF16) | A | D |
 |---|---|---|
-| Llama 405B | 171 tok/s | 348 tok/s |
-| Llama 70B | 436 tok/s | 767 tok/s |
+| Llama 405B | 171 tok/s | 348 tok/s (2.0×) |
+| Llama 70B | 436 tok/s | 767 tok/s (1.8×) |
 
 ### 5. Memory and links compound
 
@@ -199,28 +241,34 @@ D is better than B or C alone at nearly every point. The two improvements remove
 - Memory bandwidth shrinks the memory-bound part of each step.
 - The package shrinks the communication part.
 
-Once memory time has been halved, the remaining communication time is a bigger share of the step, so removing it helps more.
+Once memory time has been halved, the remaining communication time is a bigger share of the step, so removing it helps more. At 100 tok/s/user, D's lead over B is largest on Llama 405B (FP8 3.3× vs 2.1×, BF16 3.8× vs 3.1×) and Kimi K2 (BF16 4.1× vs 3.5×).
 
 ### What the added models show
 
-- **Kimi K2 shows the biggest capacity effect (BF16 best throughput: B +250%, D +264%).** Its BF16 weights are 2.06 TB.
-  - On A, the best qualifying layout is TP16, so the rack holds only 4 replicas and 8 GPUs sit idle.
-  - On B/D the model fits in 4 GPUs (514 GB of weights per GPU), so the rack holds 18 replicas.
-  - In FP8 the weights halve, the effect shrinks, and Kimi K2 behaves like DeepSeek-V3 (+113–115%).
-- **The Plaid package helps Llama 4 Maverick and GPT-OSS-120B prefill the most.** TTFT gains: Llama 4 Maverick C +29–41%, D +32–47%; GPT-OSS-120B C +20–26%, D +23–32%. Both have little compute per token (17 B and 5 B active) relative to their hidden-state AllReduces, so prefill is unusually communication-heavy.
-  - Llama 4 Maverick FP8, 32K-prompt prefill: NVLink communication drops from 20.7 ms to 7.4 ms (4.1 NVLink + 3.3 on-package), in a 46 ms step (plot `07b`).
-- **GPT-OSS-120B is the fastest model per user**: up to 3,600 tok/s/user on A and 7,200 on D in FP8. With 5 B active parameters, D doubles its peak per-user speed.
+- **Kimi K2 shows the biggest capacity effect.** At 100 tok/s/user, D gives 4.1× A's throughput in both BF16 and FP8. Its weights are 2.06 TB in BF16.
+  - On A in FP8, the best layout is TP8 with 9 replicas.
+  - On D it is TP4 with 18 replicas at twice the batch.
+  - At the 50 tok/s/user chat tier in BF16 the gap is 3.6×. There, A needs TP16, so the rack holds only 4 replicas and 8 GPUs sit idle, while D fits the model in 4 GPUs (514 GB of weights per GPU).
+- **The Plaid package helps Llama 4 Maverick and GPT-OSS-120B prefill the most.** Both have little compute per token (17 B and 5 B active) relative to their hidden-state AllReduces, so prefill is unusually communication-heavy.
+  - Llama 4 Maverick TTFT: C 1.29–1.41×, D 1.32–1.47×.
+  - GPT-OSS-120B TTFT: C 1.20–1.26×, D 1.23–1.32×.
+  - Llama 4 Maverick FP8, 32K-prompt prefill: NVLink communication shrinks 2.8×, from 20.7 ms to 7.4 ms (4.1 ms NVLink + 3.3 ms on-package), in a 46 ms step (plot `07b`).
+- **GPT-OSS-120B is the fastest model per user**: up to 3,600 tok/s/user on A and 7,200 on D in FP8 (2.0×). Even at 100 tok/s/user it runs at TP1, so the package can't help it (C 1.00×) and D's 1.9–2.1× comes entirely from HBM.
 - **Sliding-window attention multiplies capacity at long context.** GPT-OSS-120B (half its layers windowed to 128 tokens) and Llama 4 Maverick (3/4 of layers chunked to 8K) need far less KV cache at 128K. Llama 4 Maverick at batch 1 fits its full 1M-token context in every configuration.
-- **GLM-4.5 and Qwen3-Coder** behave like the other wide MoEs (DeepSeek-V3, Qwen3-235B): B gives +25–42% TPOT and D +44–58%. GLM-4.5's 92 layers make it the model most limited by the fixed per-collective overhead; its maximum per-user speed is the lowest of the MoEs (372 tok/s on A in BF16).
+- **GLM-4.5 and Qwen3-Coder** behave like the other wide MoEs (DeepSeek-V3, Qwen3-235B).
+  - TPOT: B 1.25–1.42× faster, D 1.44–1.58×.
+  - Throughput at 100 tok/s/user: D 2.2–3.7×.
+  - GLM-4.5's 92 layers make it the model most limited by the fixed per-collective overhead. Its maximum per-user speed is the lowest of the MoEs (372 tok/s on A in BF16).
 
 ### 6. Sensitivity: fixed collective overhead (`sensitivity_collective_overhead.csv`)
 
 GenZ's 5 µs start-up per collective dominates decode communication and largely decides how much C can help. If both systems had a 1 µs overhead (e.g. well-tuned fused collectives), the TPOT gain from C would grow substantially:
 
-| Workload | 5 µs (GenZ default) | 1 µs | 0 µs |
+| TPOT speed-up vs A | 5 µs (GenZ default) | 1 µs | 0 µs |
 |---|---|---|---|
-| Qwen3 FP8, batch 1: C | +20% | +71% | +191% |
-| Qwen3 FP8, batch 1: D | +24% | +91% | 4× |
+| Qwen3-235B FP8, batch 1: C | 1.20× | 1.71× | 2.91× |
+| Qwen3-235B FP8, batch 1: D | 1.24× | 1.91× | 4.02× |
+| All models, D (range) | 1.24–1.78× | 1.89–2.21× | 2.04–5.07× |
 
 **The decode results for C should be read as a lower bound.**
 
@@ -230,7 +278,7 @@ GenZ charges FlashAttention's on-chip score tiles at a generic 18 TB/s SRAM band
 
 With unconstrained on-chip bandwidth:
 - Absolute TTFT at 32K–128K drops by 1.5–2.5×.
-- Plaid's relative TTFT gain rises, e.g. Llama 70B at 128K from +5% to +15%.
+- Plaid's relative TTFT gain rises, e.g. Llama 70B at 128K from 1.05× to 1.15×.
 - Decode is unaffected.
 
 ## Limitations (not silently approximated)
@@ -244,6 +292,7 @@ With unconstrained on-chip bandwidth:
    - The MTP / speculative-decoding heads of DeepSeek-V3, Kimi K2 and GLM-4.5 are not modelled.
 5. **Idealised MoE routing.** Routing is uniform and perfectly balanced, with no expert load imbalance. EP All-to-All volumes follow GenZ's convention.
 6. **Long context limits.** Qwen3 beyond 32K assumes YaRN rope scaling. 128K input + 1K output slightly exceeds the 128K maximum of Llama 3.1, Qwen3-235B, Kimi K2, GPT-OSS and GLM-4.5; these rows are flagged `exceeds_model_max_len`.
-7. **"Best throughput" is capped by the swept batch range** (max 256 per replica). Every configuration's optimum sits at batch 256, so absolute best-throughput numbers would rise with larger batches. The A–D comparison at that cap is still like-for-like.
+7. **"Best throughput" is capped by the swept batch range** (max 256 per replica). At the 50 and 100 tok/s/user tiers most configurations' optimum sits at batch 256, so absolute best-throughput numbers would rise with larger batches. The A–D comparison at that cap is still like-for-like.
+10. **No speculative decoding or multi-token prediction.** Industry per-user speeds of 100–200 tok/s usually rely on these. Every tier here is reached with plain decode, which is harder; with speculation, every configuration would reach higher per-user speeds at the same batch.
 8. **No memory headroom.** Nothing is reserved for activations or runtime buffers. Maximum batch and context are therefore optimistic by the same margin for all configurations.
 9. **No serving-system effects.** There is no scheduler, continuous batching or chunked prefill. Each point is one static batch.

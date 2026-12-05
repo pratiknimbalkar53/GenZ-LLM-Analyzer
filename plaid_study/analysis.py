@@ -48,7 +48,14 @@ REF_TP8 = {
 }
 N_MAIN = 72
 CTX_MAIN = 8192
-SLO_TOK_S_USER = 50.0        # interactivity floor for "best achievable" numbers
+# Interactivity (output tok/s per user) targets, from current industry
+# benchmarks (see README "Interactivity targets"):
+#   50  - chat floor (InferenceMAX v1 headline point; ~2x MLPerf interactive)
+#   100 - primary: reasoning / agentic serving (InferenceX GB300 frontier
+#         points ~90-120; NVIDIA's 100 tok/s/user headline)
+#   200 - premium agentic coding (Vera Rubin-era AgentX points 160-200+)
+SLO_TIERS = (50.0, 100.0, 200.0)
+SLO_TOK_S_USER = 100.0       # primary target for "best achievable" numbers
 
 # Validated categorical palette (slots 1-4, fixed order) + secondary encoding.
 COLORS = {"A": "#257de0", "B": "#f47230", "C": "#00b894", "D": "#f2a600"}
@@ -288,13 +295,18 @@ def improvement_table(df):
                 c = s[s.config == ck].set_index(["batch", "input_len"]).loc[ok]
                 row[f"{ck}_TPOT_speedup"] = float(np.exp(np.mean(np.log(a.loc[ok].tpot_ms / c.tpot_ms))))
                 row[f"{ck}_TTFT_speedup"] = float(np.exp(np.mean(np.log(a.loc[ok].ttft_ms / c.ttft_ms))))
-            # best achievable throughput at the SLO, any parallelism/batch
-            b = d[(d.model == mk) & (d.input_len == CTX_MAIN) & d.fits & (d.tok_s_user >= SLO_TOK_S_USER)]
-            best = b.groupby("config").tok_s_system.max()
-            for ck in "ABCD":
-                row[f"{ck}_best_tok_s_at_SLO"] = float(best.get(ck, np.nan))
+            # best achievable throughput at each interactivity target, any parallelism/batch
+            for slo in SLO_TIERS:
+                b = d[(d.model == mk) & (d.input_len == CTX_MAIN) & d.fits & (d.tok_s_user >= slo)]
+                best = b.groupby("config").tok_s_system.max()
+                for ck in "ABCD":
+                    row[f"{ck}_best_tok_s_at_{slo:.0f}"] = float(best.get(ck, np.nan))
+                for ck in "BCD":
+                    a_ = row[f"A_best_tok_s_at_{slo:.0f}"]
+                    row[f"{ck}_best_x_at_{slo:.0f}"] = (row[f"{ck}_best_tok_s_at_{slo:.0f}"] / a_
+                                                       if a_ > 0 else np.nan)
             for ck in "BCD":
-                row[f"{ck}_best_gain_pct"] = 100 * (row[f"{ck}_best_tok_s_at_SLO"] / row["A_best_tok_s_at_SLO"] - 1)
+                row[f"{ck}_best_x"] = row[f"{ck}_best_x_at_{SLO_TOK_S_USER:.0f}"]
             # max per-user speed achievable (lowest TPOT), 8K ctx
             u = d[(d.model == mk) & (d.input_len == CTX_MAIN) & d.fits].groupby("config").tok_s_user.max()
             for ck in "ABCD":
@@ -303,36 +315,116 @@ def improvement_table(df):
     return pd.DataFrame(out)
 
 
+def _fmt_x(v):
+    return f"{v:.2f}×" if v < 10 else f"{v:.0f}×"
+
+
 def fig_improvement(imp):
     fig, axes = plt.subplots(3, 2, figsize=(15, 10.5))
-    fig.suptitle(f"Improvement over A (Standard Rubin)  ·  {N_MAIN} GPUs", fontsize=11,
-                 fontweight="bold", color=TEXT, x=0.01, ha="left")
-    metrics = [("TPOT_speedup", "TPOT speed-up (geomean, ref. parallelism)", lambda v: (v - 1) * 100),
-               ("TTFT_speedup", "TTFT speed-up (geomean, ref. parallelism)", lambda v: (v - 1) * 100),
-               ("best_gain_pct", f"Best throughput at ≥{SLO_TOK_S_USER:.0f} tok/s/user, {_fmt_ctx(CTX_MAIN)} ctx", lambda v: v)]
+    fig.suptitle(f"Improvement over A (Standard Rubin), × faster / × more  ·  {N_MAIN} GPUs  ·  A = 1.0×",
+                 fontsize=11, fontweight="bold", color=TEXT, x=0.01, ha="left")
+    metrics = [("TPOT_speedup", "Time-per-output-token speed-up (geomean, ref. parallelism)"),
+               ("TTFT_speedup", "Time-to-first-token speed-up (geomean, ref. parallelism)"),
+               ("best_x", f"Best system throughput at ≥{SLO_TOK_S_USER:.0f} tok/s/user, "
+                          f"{_fmt_ctx(CTX_MAIN)} ctx, any parallelism")]
     for r, bits in enumerate(["bf16", "fp8"]):
         sub = imp[imp.bits == bits]
-        for c, (key, title, f) in enumerate(metrics):
+        for c, (key, title) in enumerate(metrics):
             ax = axes[c, r]
             x = np.arange(len(sub))
             w = 0.26
             for i, ck in enumerate("BCD"):
-                vals = [f(v) for v in sub[f"{ck}_{key}"]]
+                vals = list(sub[f"{ck}_{key}"])
                 bars = ax.bar(x + (i - 1) * w, vals, w * 0.92, color=COLORS[ck], label=LABELS[ck])
                 for b, v in zip(bars, vals):
                     if np.isfinite(v):
-                        ax.text(b.get_x() + b.get_width() / 2, b.get_height(), f"{v:.0f}",
-                                ha="center", va="bottom", fontsize=6.5, color=TEXT)
+                        ax.text(b.get_x() + b.get_width() / 2, b.get_height(), f"{v:.2f}" if v < 3 else f"{v:.1f}",
+                                ha="center", va="bottom", fontsize=5.8, color=TEXT)
+                    else:
+                        ax.text(b.get_x() + b.get_width() / 2, 0.02, "A n/a", rotation=90,
+                                ha="center", va="bottom", fontsize=6, color=TEXT2)
             ax.set_xticks(x); ax.set_xticklabels([SHORT[m] for m in sub.model], fontsize=7.5)
             ax.margins(y=0.12)
-            ax.axhline(0, color=TEXT2, lw=0.8)
-            ax.set_ylabel("% better than A")
+            ax.axhline(1.0, color=TEXT2, lw=0.9, ls=":")
+            ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:g}×"))
+            ax.set_ylabel("× vs A")
             ax.set_title(f"{title}\n{bits.upper()}", fontsize=8.5)
             ax.grid(axis="x", visible=False)
     h, l = axes[0, 0].get_legend_handles_labels()
     fig.legend(h, l, loc="lower center", ncol=3, bbox_to_anchor=(0.5, 0.0))
     fig.tight_layout(rect=(0, 0.03, 1, 0.96))
     _save(fig, "08_relative_improvement")
+
+
+INTERACTIVITY_GRID = np.array([25, 35, 50, 70, 100, 140, 200, 280, 400, 560, 800, 1100, 1600, 2200, 3200])
+
+
+def ok_any(best):
+    return np.isfinite(np.array(best["A"], dtype=float)) | np.isfinite(np.array(best["D"], dtype=float))
+
+
+def fig_advantage_vs_interactivity(df, bits, tables):
+    """B/C/D throughput advantage over A as the per-user speed target rises."""
+    d = at_n(df[(df.bits == bits) & (df.input_len == CTX_MAIN) & df.fits], N_MAIN)
+    fig, axes = _grid_fig(f"Throughput advantage over A vs. interactivity target  ·  {N_MAIN} GPUs, "
+                          f"{_fmt_ctx(CTX_MAIN)} in / 1K out, {bits.upper()}, best parallelism & batch per target  ·  "
+                          f"shaded: industry range {SLO_TIERS[0]:.0f}–{SLO_TIERS[-1]:.0f} tok/s/user")
+    rows = []
+    for ax, mk in zip(axes, MODELS):
+        m = d[d.model == mk]
+        best = {ck: [m[(m.config == ck) & (m.tok_s_user >= g)].tok_s_system.max() for g in INTERACTIVITY_GRID]
+                for ck in "ABCD"}
+        for ck in "BCD":
+            ratio = np.array(best[ck]) / np.array(best["A"])
+            ok = np.isfinite(ratio)
+            ax.plot(INTERACTIVITY_GRID[ok], ratio[ok], color=COLORS[ck], marker=MARKERS[ck], ls=STYLES[ck], ms=3)
+            _direct_label(ax, INTERACTIVITY_GRID[ok], ratio[ok], ck)
+        for i, g in enumerate(INTERACTIVITY_GRID):
+            rows.append(dict(model=mk, bits=bits, min_tok_s_user=g,
+                             **{f"{ck}_best_tok_s": best[ck][i] for ck in "ABCD"},
+                             **{f"{ck}_x_vs_A": best[ck][i] / best["A"][i] for ck in "BCD"}))
+        a_max = m[m.config == "A"].tok_s_user.max()
+        ax.axvspan(SLO_TIERS[0], SLO_TIERS[-1], color="#f0f0f0", zorder=0)
+        ax.axvline(SLO_TOK_S_USER, color=TEXT2, lw=0.8, ls="--")
+        ax.text(SLO_TOK_S_USER, 0.90, f" {SLO_TOK_S_USER:.0f}", transform=ax.get_xaxis_transform(),
+                color=TEXT2, fontsize=7, va="bottom", ha="left")
+        ax.axvline(a_max, color=COLORS["A"], lw=0.8, ls=":")
+        ax.text(a_max, 0.12, "A max ", transform=ax.get_xaxis_transform(), color=TEXT2, fontsize=7,
+                va="bottom", ha="right")
+        ax.axhline(1.0, color=TEXT2, lw=0.8)
+        ax.set_xscale("log")
+        ticks = [t for t in (25, 50, 100, 200, 400, 800, 1600, 3200) if t <= INTERACTIVITY_GRID[ok_any(best)].max() * 1.01]
+        ax.set_xticks(ticks); ax.set_xticklabels([f"{t:g}" for t in ticks])
+        ax.xaxis.set_minor_formatter(plt.NullFormatter())
+        ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:g}×"))
+        ax.set_title(MODEL_LABELS[mk]); ax.set_xlabel("Minimum output tokens/s per user")
+        ax.set_ylabel("Best throughput, × vs A")
+    _legend(fig); _save(fig, f"09_advantage_vs_interactivity_{bits}")
+    tables[f"advantage_vs_interactivity_{bits}"] = pd.DataFrame(rows)
+
+
+def slo_tier_table(df):
+    """Best rack throughput and the configuration that achieves it at each interactivity tier."""
+    rows = []
+    for bits in sorted(df.bits.unique()):
+        d = at_n(df[(df.bits == bits) & (df.input_len == CTX_MAIN) & df.fits], N_MAIN)
+        for mk in MODELS:
+            for slo in SLO_TIERS:
+                a_best = None
+                for ck in "ABCD":
+                    s = d[(d.model == mk) & (d.config == ck) & (d.tok_s_user >= slo)]
+                    if not len(s):
+                        rows.append(dict(model=mk, bits=bits, min_tok_s_user=slo, config=ck,
+                                         reachable=False))
+                        continue
+                    r = s.loc[s.tok_s_system.idxmax()]
+                    if ck == "A":
+                        a_best = r.tok_s_system
+                    rows.append(dict(model=mk, bits=bits, min_tok_s_user=slo, config=ck, reachable=True,
+                                     tok_s_system=r.tok_s_system, tok_s_gpu=r.tok_s_gpu,
+                                     tok_s_user=r.tok_s_user, tp=r.tp, ep=r.ep, pp=r.pp, dp=r.dp,
+                                     batch=r.batch, x_vs_A=(r.tok_s_system / a_best) if a_best else np.nan))
+    return pd.DataFrame(rows)
 
 
 def capacity_table(df):
@@ -390,11 +482,11 @@ def representative_table(df):
     t = pd.concat(sel)[cols].copy()
     base = t[t.config == "A"].set_index(["model", "bits", "batch", "input_len"])
     for m in ("ttft_ms", "tpot_ms"):
-        t[f"{m}_improvement_pct_vs_A"] = [
-            100 * (base.loc[(r.model, r.bits, r.batch, r.input_len), m] / getattr(r, m) - 1)
+        t[f"{m.replace('_ms', '')}_speedup_x_vs_A"] = [
+            base.loc[(r.model, r.bits, r.batch, r.input_len), m] / getattr(r, m)
             for r in t.itertuples()]
-    t["tok_s_system_gain_pct_vs_A"] = [
-        100 * (r.tok_s_system / base.loc[(r.model, r.bits, r.batch, r.input_len), "tok_s_system"] - 1)
+    t["tok_s_system_x_vs_A"] = [
+        r.tok_s_system / base.loc[(r.model, r.bits, r.batch, r.input_len), "tok_s_system"]
         for r in t.itertuples()]
     return t
 
@@ -472,6 +564,8 @@ def main():
                       f"05_tpot_vs_batch_{bits}", tables)
         fig_gpu_scaling(df, bits, tables)
         fig_breakdown(df, bits, tables)
+        fig_advantage_vs_interactivity(df, bits, tables)
+    tables["slo_tiers"] = slo_tier_table(df)
     imp = improvement_table(df)
     fig_improvement(imp)
     tables["improvement_summary"] = imp
