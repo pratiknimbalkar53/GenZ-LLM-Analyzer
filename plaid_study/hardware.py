@@ -132,6 +132,12 @@ CONFIGS = {
 
 GPU_COUNTS = (4, 8, 16, 32, 72)          # 72 = NVL72 rack / 18 Plaid packages
 
+# On-chip (SRAM) bandwidth used by GenZ for tensors pinned on-chip (FlashAttention
+# score tiles, decode activations). None = GenZ's generic NPU default of
+# 18,000 GB/s, which is kept for the main study; analysis.py overrides it in a
+# sensitivity case.
+ONCHIP_BW_GBPS = None
+
 # Efficiency factors: GenZ default (system_eff = 1, comm_efficiency = 1).
 COMPUTE_EFF = 1.0
 MEMORY_EFF = 1.0
@@ -150,7 +156,9 @@ def make_npu(cfg: SystemConfig, bits: str):
     """
     from GenZ import NPU
     mult = NPU.compute_multiplier[bits]
-    return NPU(flops=cfg.gpu.peak_tflops[bits] * mult,
+    extra = {} if ONCHIP_BW_GBPS is None else {"onchip_mem_bw": to_genz_bw(ONCHIP_BW_GBPS)}
+    return NPU(**extra,
+               flops=cfg.gpu.peak_tflops[bits] * mult,
                frequency=1000,
                off_chip_mem_size=cfg.gpu.hbm_capacity_gb * 1024,   # MiB
                offchip_mem_bw=to_genz_bw(cfg.gpu.hbm_bw_gbps),

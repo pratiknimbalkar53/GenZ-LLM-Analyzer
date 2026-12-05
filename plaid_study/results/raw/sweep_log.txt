@@ -1,0 +1,12 @@
+llama3.1-70b: 33 parallel strategies
+llama3.1-405b: 33 parallel strategies
+deepseek-v3: 99 parallel strategies
+qwen3-235b-a22b: 100 parallel strategies
+25440 operating points x 4 configurations
+  0/25440  1s
+  5000/25440  23s
+  10000/25440  60s
+  15000/25440  107s
+  20000/25440  136s
+  25000/25440  166s
+wrote 101760 rows to /home/user/abhibambhaniya/genz-llm-analyzer/plaid_study/results/raw/sweep_replica.csv.gz in 176s
