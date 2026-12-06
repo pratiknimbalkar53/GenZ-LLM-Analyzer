@@ -18,7 +18,7 @@ from GenZ.analyse_model import analysis_model, get_summary_table
 from GenZ.Models import ResidencyInfo, OpType, CollectiveType
 
 from .hardware import CONFIGS, make_npu, RUBIN_GPU, PLAID_RUBIN_GPU
-from .models import MODELS, build_rows
+from .models import MODELS, build_rows, kv_elems_linear
 from .collectives import (collective_time, message_pass_time,
                           pp_intra_fraction, CommResult)
 
@@ -204,15 +204,26 @@ def evaluate(model_key, bits, B, Lin, Lout, t, e, pp, n_gpus=None,
         # to KV linear in context.
         ctx_mid = Lin + Lgen_mid
         n_full, n_win, W = _kv_layers(mc)
-        k = kv_mid / ub / _kv_tokens(ctx_mid, n_full, n_win, W)
         weights_pg = max(w_pre, w_dec) / pp
-        kv_seq = k * _kv_tokens(Lin + Lout, n_full, n_win, W) / pp
-        kv_pg = kv_seq * B
         cap = cfg.gpu.hbm_capacity_gb * GIB
-        fits = weights_pg + kv_pg <= cap
         free = cap - weights_pg
+        linear = hasattr(mc, "linear_attn")
+        if linear:
+            # KDA state (fixed) + MLA latent KV and indexer keys (per token),
+            # at the study precision, computed analytically.
+            fixed, per_tok = kv_elems_linear(mc, t, e)
+            nbytes = {"bf16": 2, "fp8": 1}[bits]
+            kv_seq = (fixed + per_tok * (Lin + Lout)) * nbytes / pp
+        else:
+            k = kv_mid / ub / _kv_tokens(ctx_mid, n_full, n_win, W)
+            kv_seq = k * _kv_tokens(Lin + Lout, n_full, n_win, W) / pp
+        kv_pg = kv_seq * B
+        fits = weights_pg + kv_pg <= cap
         max_batch = int(free // kv_seq) if free > 0 else 0
-        if free > 0:
+        if linear:
+            c = (free * pp / nbytes - fixed) / per_tok if free > 0 else 0
+            max_ctx = int(c) - Lout if c > 0 else 0
+        elif free > 0:
             tok_budget = free * pp / k                 # layer-tokens that fit
             if n_full == 0:
                 c = mc.max_model_len if tok_budget >= n_win * W else tok_budget / n_win

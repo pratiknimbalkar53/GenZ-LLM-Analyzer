@@ -69,7 +69,7 @@ def heat_tiers(df):
     M = np.array([[row(mk, b)[f"D_best_x_at_{s:.0f}"] for b, s in cols] for mk in MODELS])
     Dok = np.array([[np.isfinite(row(mk, b)[f"D_best_tok_s_at_{s:.0f}"]) for b, s in cols] for mk in MODELS])
     cmap = LinearSegmentedColormap.from_list("plaid", ["#213149", "#2f4f80", "#56769e", "#95b4df", "#cfe3fe"])
-    fig, ax = plt.subplots(figsize=(3.4 + 2.0 * len(cols), 6.6))
+    fig, ax = plt.subplots(figsize=(3.4 + 2.0 * len(cols), 0.6 + 0.67 * len(MODELS)))
     shown = np.log(np.clip(np.nan_to_num(M, nan=1.0), 1, 16))
     shown[~np.isfinite(M) & Dok] = np.log(16)        # A cannot reach it: brightest
     ax.imshow(shown, cmap=cmap, aspect="auto", vmin=0, vmax=np.log(16))
@@ -148,7 +148,8 @@ def advantage(df, bits="fp8", models=BRIEF):
 BAR_NAME = {"llama3.1-70b": "Llama\n70B", "llama3.1-405b": "Llama\n405B",
             "deepseek-v3": "DS-V3", "qwen3-235b-a22b": "Qwen3\n235B", "kimi-k2": "Kimi\nK2",
             "gpt-oss-120b": "gpt-oss\n120B", "glm-4.5": "GLM\n4.5",
-            "qwen3-coder-480b": "Qwen3\nCoder", "llama4-maverick": "Mav-\nerick"}
+            "qwen3-coder-480b": "Qwen3\nCoder", "llama4-maverick": "Mav-\nerick",
+            "kimi-k3.1-pro": "Kimi\nK3.1"}
 
 
 def speedup_bars(df, bits="fp8"):

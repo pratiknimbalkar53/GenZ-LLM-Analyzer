@@ -146,6 +146,47 @@ LLAMA4_MAVERICK = ModelConfig(
 LLAMA4_MAVERICK.dense_ffn_layers = 24
 LLAMA4_MAVERICK.window_layers, LLAMA4_MAVERICK.window_size = 36, 8192
 
+# Kimi K3.1 Pro (moonshotai/Kimi-K3.1-Pro, config.json and K3 modeling code
+# fetched from Hugging Face in December 2026). 2.78T total / ~104B active,
+# a post-trained Kimi K3 with the same architecture:
+#   * 93 layers. 69 use Kimi Delta Attention (KDA, linear attention): 96 heads
+#     x 128, q/k/v/output-gate/out projections, and a fixed per-sequence state
+#     of 96 x 128 x 128 per layer instead of a KV cache. 24 (every 4th, plus the
+#     last) use MLA with DeepSeek Sparse Attention (DSA): a 32-head x 128
+#     indexer scores every cached token and attention reads only the top 2048.
+#   * Layer 1 has a dense FFN (33792); the other 92 are latent MoE: hidden 7168
+#     is projected to a 3584-wide latent before routing, 896 experts top-16
+#     (each 3584 -> 3072 -> 3584) work in the latent, and the result is
+#     projected back up. 2 shared experts (2 x 3072) run at full width.
+#   * Expert weights ship in MXFP4; like GPT-OSS-120B it is evaluated here at
+#     the study precisions (BF16 / FP8). Vision encoder and attention
+#     residuals are ignored.
+# How it is modelled (see build_rows / kv_elems_linear):
+#   * MLA as GQA with 2 KV heads x 144 (576 elem/token), as for DeepSeek-V3,
+#     plus the sigmoid output gate. DSA: attention over min(ctx, 2048) keys;
+#     indexer = MQA-style score op over the full context (128-elem key cache
+#     per token, replicated across TP). The KV cache still holds every token.
+#   * KDA decode: the state is read and written once per token (two
+#     score-style ops over a 128 x 128 "cache" per head). KDA prefill: chunked
+#     form, approximated as attention over a 192-key span (64-token chunk +
+#     128-dim state). State is held at the study precision, like KV.
+#   * Latent MoE: latent projections replicated on each TP rank; with TP>1
+#     the routed output is AllReduced in the latent (3584) before its norm,
+#     in addition to the full-width FFN AllReduce for the shared experts.
+KIMI_K31_PRO = ModelConfig(
+    model="moonshotai/Kimi-K3.1-Pro",
+    hidden_size=7168, num_attention_heads=96, num_key_value_heads=2, head_dim=144,
+    num_decoder_layers=93, num_ffi=2,
+    intermediate_size=33792, moe_intermediate_size=3072,
+    num_experts=896, expert_top_k=16,
+    n_shared_experts=1, shared_expert_intermediate_size=6144,
+    first_k_dense_replace=1,
+    vocab_size=163840, max_model_len=1048576, hidden_act="silu",
+)
+KIMI_K31_PRO.moe_hidden_size = 3584
+KIMI_K31_PRO.linear_attn = dict(layers=69, heads=96, head_dim=128, conv=4, prefill_span=192)
+KIMI_K31_PRO.sparse_attn = dict(topk=2048, index_heads=32, index_dim=128, q_lora=1536, v_head_dim=128)
+
 MODELS = {
     "llama3.1-70b": get_configs("meta-llama/Llama-3.1-70B"),
     "llama3.1-405b": get_configs("meta-llama/Llama-3.1-405B"),
@@ -156,6 +197,7 @@ MODELS = {
     "glm-4.5": GLM_45,
     "qwen3-coder-480b": QWEN3_CODER_480B,
     "llama4-maverick": LLAMA4_MAVERICK,
+    "kimi-k3.1-pro": KIMI_K31_PRO,
 }
 MODEL_LABELS = {
     "llama3.1-70b": "Llama 3.1 70B",
@@ -167,6 +209,7 @@ MODEL_LABELS = {
     "glm-4.5": "GLM-4.5",
     "qwen3-coder-480b": "Qwen3-Coder-480B",
     "llama4-maverick": "Llama 4 Maverick",
+    "kimi-k3.1-pro": "Kimi K3.1 Pro",
 }
 
 
@@ -176,8 +219,46 @@ def n_dense_ffn(mc: ModelConfig) -> int:
     return getattr(mc, "dense_ffn_layers", None) or (mc.first_k_dense_replace or 0)
 
 
+def _param_count_linear(mc: ModelConfig) -> dict:
+    """Parameters of the Kimi K3.1-style model exactly as built below."""
+    D, L, V = mc.hidden_size, mc.num_decoder_layers, mc.vocab_size
+    la, sa = mc.linear_attn, mc.sparse_attn
+    n_kda, n_mla = la["layers"], L - la["layers"]
+    P = la["heads"] * la["head_dim"]
+    kda = 5 * D * P                                   # q, k, v, gate, out
+    H, Hkv, hd = mc.num_attention_heads, mc.num_key_value_heads, mc.head_dim
+    mla = D * (H + 2 * Hkv) * hd + H * hd * D + D * H * sa["v_head_dim"] \
+        + sa["q_lora"] * sa["index_heads"] * sa["index_dim"] + D * (sa["index_dim"] + sa["index_heads"])
+    nd = n_dense_ffn(mc)
+    dense = (mc.num_ffi + 1) * D * mc.intermediate_size
+    Dm = mc.moe_hidden_size
+    expert = (mc.num_ffi + 1) * Dm * mc.moe_intermediate_size
+    common = 2 * D * Dm + mc.n_shared_experts * (mc.num_ffi + 1) * D * mc.shared_expert_intermediate_size \
+        + D * mc.num_experts
+    base = n_kda * kda + n_mla * mla + nd * dense + 2 * V * D
+    tot = base + (L - nd) * (mc.num_experts * expert + common)
+    act = base + (L - nd) * (mc.expert_top_k * expert + common)
+    return {"total_B": tot / 1e9, "active_B": act / 1e9}
+
+
+def kv_elems_linear(mc: ModelConfig, t: int, e: int):
+    """(fixed, per_token) cache elements per sequence on one GPU (whole model,
+    before dividing by PP) for the KDA + DSA model: KDA state and short-conv
+    state are fixed; MLA latent KV and the indexer key grow with context."""
+    tp = t * e
+    la, sa = mc.linear_attn, mc.sparse_attn
+    Hn = max(ceil(la["heads"] / tp), 1)
+    hd = la["head_dim"]
+    fixed = la["layers"] * (Hn * hd * hd + (la["conv"] - 1) * 3 * Hn * hd)
+    Hkv = max(ceil(mc.num_key_value_heads / tp), 1)
+    per_tok = (mc.num_decoder_layers - la["layers"]) * (2 * Hkv * mc.head_dim + sa["index_dim"])
+    return fixed, per_tok
+
+
 def param_count(mc: ModelConfig) -> dict:
     """Analytic parameter counts (for sanity checks against published sizes)."""
+    if hasattr(mc, "linear_attn"):
+        return _param_count_linear(mc)
     D, L = mc.hidden_size, mc.num_decoder_layers
     attn = D * (mc.num_attention_heads * mc.head_dim + 2 * mc.num_key_value_heads * mc.head_dim) \
         + mc.num_attention_heads * mc.head_dim * D
@@ -238,6 +319,7 @@ def _moe_ffn(mc, t, e, phase, B, L):
     uniform-routing expectation above.
     """
     D, fi, E, K = mc.hidden_size, mc.num_ffi, mc.num_experts, mc.expert_top_k
+    Dm = getattr(mc, "moe_hidden_size", None) or D    # latent MoE width
     Df = max(ceil(mc.moe_intermediate_size / t), 1)
     n = L                                       # tokens per sequence this step
     res = ResidencyInfo.All_offchip if phase == "prefill" else ResidencyInfo.AC_onchip
@@ -250,17 +332,23 @@ def _moe_ffn(mc, t, e, phase, B, L):
     rows = [(["Gate", E, n, D, 1, 1, res, OpType.GEMM], None)]
     if t > 1:
         rows.append((["Gate AR", n, E, 1, 1, t, CollectiveType.AllReduce, OpType.Sync], None))
+    if Dm != D:             # latent down-projection, replicated on each TP rank
+        rows.append((["latent down", Dm, n, D, 1, 1, res, OpType.GEMM], None))
     if e > 1:
-        rows.append((["Dispatch A2A", n, K * D, 1, 1, e, CollectiveType.All2All, OpType.Sync], None))
+        rows.append((["Dispatch A2A", n, K * Dm, 1, 1, e, CollectiveType.All2All, OpType.Sync], None))
     # grouped expert GEMM: batch forced to 1, N = tokens per active expert
-    rows.append((["up+gate", act_i * Df * fi, tok_per_expert, D, 1, 1, res, OpType.GEMM], 1))
-    rows.append((["down", D, tok_per_expert, act_i * Df, 1, 1, res, OpType.GEMM], 1))
+    rows.append((["up+gate", act_i * Df * fi, tok_per_expert, Dm, 1, 1, res, OpType.GEMM], 1))
+    rows.append((["down", Dm, tok_per_expert, act_i * Df, 1, 1, res, OpType.GEMM], 1))
     unused = E_loc - act_i
     if unused > 0:          # resident but not read this step (weights only)
-        rows.append((["up+gate", unused * Df * fi, 0, D, 1, 1, ResidencyInfo.All_offchip, OpType.GEMM], 1))
-        rows.append((["down", D, 0, unused * Df, 1, 1, ResidencyInfo.All_offchip, OpType.GEMM], 1))
+        rows.append((["up+gate", unused * Df * fi, 0, Dm, 1, 1, ResidencyInfo.All_offchip, OpType.GEMM], 1))
+        rows.append((["down", Dm, 0, unused * Df, 1, 1, ResidencyInfo.All_offchip, OpType.GEMM], 1))
     if e > 1:
-        rows.append((["Collect A2A", n, K * D, 1, 1, e, CollectiveType.All2All, OpType.Sync], None))
+        rows.append((["Collect A2A", n, K * Dm, 1, 1, e, CollectiveType.All2All, OpType.Sync], None))
+    if Dm != D:             # reduce TP partial sums before the latent norm, then project up
+        if t > 1:
+            rows.append((["Latent AR", n, Dm, 1, 1, t, CollectiveType.AllReduce, OpType.Sync], None))
+        rows.append((["latent up", D, n, Dm, 1, 1, res, OpType.GEMM], None))
     if mc.n_shared_experts:
         Ds = max(ceil(mc.shared_expert_intermediate_size / t), 1) * mc.n_shared_experts
         rows.append((["shared up+gate", Ds * fi, n, D, 1, 1, res, OpType.GEMM], None))
@@ -268,6 +356,52 @@ def _moe_ffn(mc, t, e, phase, B, L):
     if t > 1:
         rows.append((["FFN AR", n, D, 1, 1, t, CollectiveType.AllReduce, OpType.Sync], None))
     return rows, {"active_experts_per_gpu": act, "experts_per_gpu": E_loc}
+
+
+def _kda_rows(mc, pc, phase, Lin, Lgen):
+    """One Kimi Delta Attention layer on one GPU (heads sharded over TP*EP,
+    as GenZ shards attention)."""
+    la = mc.linear_attn
+    tp = pc.tensor_parallel * pc.expert_parallel
+    Hn = max(ceil(la["heads"] / tp), 1)
+    hd, D = la["head_dim"], mc.hidden_size
+    pre = phase == "prefill"
+    n = Lin if pre else 1
+    res = ResidencyInfo.All_offchip if pre else ResidencyInfo.AC_onchip
+    rows = [["KDA qkvg", 4 * Hn * hd, n, D, 1, 1, res, OpType.GEMM]]
+    if pre:
+        span = min(Lin, la["prefill_span"])
+        rows += [["Logit", Hn, Lin, span, hd, Hn, ResidencyInfo.C_onchip, OpType.Logit],
+                 ["Attend", Hn, Lin, span, hd, Hn, ResidencyInfo.A_onchip, OpType.Attend]]
+    else:   # read + write the hd x hd state of each head
+        rows += [["Logit Suf", Hn, 1, hd, hd, Hn, ResidencyInfo.AC_onchip, OpType.Logit],
+                 ["Attend Suf", Hn, 1, hd, hd, Hn, ResidencyInfo.AC_onchip, OpType.Attend]]
+    rows.append(["Out Proj", D, n, Hn * hd, 1, 1, res, OpType.GEMM])
+    if tp > 1:
+        rows.append(["MHA AR", n, D, 1, 1, tp, CollectiveType.AllReduce, OpType.Sync])
+    return [(r, None) for r in rows]
+
+
+def _dsa_rows(mc, pc, phase, Lin, Lgen, attn_rows):
+    """One MLA + DeepSeek Sparse Attention layer: GenZ attention over the
+    top-k keys, plus the output gate, the indexer projections and the
+    indexer's score pass over the whole context."""
+    sa = mc.sparse_attn
+    tp = pc.tensor_parallel * pc.expert_parallel
+    Hi = max(ceil(sa["index_heads"] / tp), 1)
+    Hq = max(ceil(mc.num_attention_heads / tp), 1)
+    di, D = sa["index_dim"], mc.hidden_size
+    pre = phase == "prefill"
+    n = Lin if pre else 1
+    res = ResidencyInfo.All_offchip if pre else ResidencyInfo.AC_onchip
+    rows = [(["Attn gate", Hq * sa["v_head_dim"], n, D, 1, 1, res, OpType.GEMM], None),
+            (["Indexer q", Hi * di, n, sa["q_lora"], 1, 1, res, OpType.GEMM], None),
+            (["Indexer k+w", di + Hi, n, D, 1, 1, res, OpType.GEMM], None)]
+    if pre:
+        rows.append((["Logit", Hi, Lin, Lin, di, 1, ResidencyInfo.C_onchip, OpType.Logit], None))
+    else:
+        rows.append((["Logit Suf", Hi, 1, Lin + Lgen, di, 1, ResidencyInfo.AC_onchip, OpType.Logit], None))
+    return rows + attn_rows(sa["topk"])
 
 
 def build_rows(mc: ModelConfig, phase: str, B: int, Lin: int, Lgen: int,
@@ -308,10 +442,15 @@ def build_rows(mc: ModelConfig, phase: str, B: int, Lin: int, Lgen: int,
     # Latency is a sum over operators, so attention and FFN blocks can be
     # repeated independently (needed for interleaved layer patterns).
     blocks = []
-    if L - n_win:
-        blocks.append((L - n_win, attn_rows()))
-    if n_win:
-        blocks.append((n_win, attn_rows(W)))
+    if hasattr(mc, "linear_attn"):
+        la = mc.linear_attn
+        blocks.append((la["layers"], _kda_rows(mc, pc, phase, Lin, Lgen)))
+        blocks.append((L - la["layers"], _dsa_rows(mc, pc, phase, Lin, Lgen, attn_rows)))
+    else:
+        if L - n_win:
+            blocks.append((L - n_win, attn_rows()))
+        if n_win:
+            blocks.append((n_win, attn_rows(W)))
     nd = n_dense_ffn(mc)
     if nd:
         blocks.append((nd, _dense_ffn(mc, t, phase, L_step, mc.intermediate_size)))

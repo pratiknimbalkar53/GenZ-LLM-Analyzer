@@ -33,6 +33,7 @@ REF = {
     "glm-4.5": (4, 2, 1),
     "qwen3-coder-480b": (4, 2, 1),
     "llama4-maverick": (4, 2, 1),
+    "kimi-k3.1-pro": (4, 2, 3),      # 5.6 TB of BF16 weights: 24 GPUs (6.9 TB on A)
 }
 # TP spanning two packages, for the TP-placement comparison.
 REF_TP8 = {
@@ -45,6 +46,7 @@ REF_TP8 = {
     "glm-4.5": (8, 1, 1),
     "qwen3-coder-480b": (8, 1, 1),
     "llama4-maverick": (8, 1, 1),
+    "kimi-k3.1-pro": (8, 1, 3),
 }
 N_MAIN = 72
 CTX_MAIN = 8192
@@ -105,7 +107,8 @@ def strat(d, s):
 SHORT = {"llama3.1-70b": "Llama\n70B", "llama3.1-405b": "Llama\n405B",
          "deepseek-v3": "DeepSeek\nV3", "qwen3-235b-a22b": "Qwen3\n235B",
          "kimi-k2": "Kimi\nK2", "gpt-oss-120b": "gpt-oss\n120B", "glm-4.5": "GLM\n4.5",
-         "qwen3-coder-480b": "Qwen3\nCoder", "llama4-maverick": "Llama4\nMaverick"}
+         "qwen3-coder-480b": "Qwen3\nCoder", "llama4-maverick": "Llama4\nMaverick",
+         "kimi-k3.1-pro": "Kimi\nK3.1 Pro"}
 
 
 def _fmt_ctx(x):

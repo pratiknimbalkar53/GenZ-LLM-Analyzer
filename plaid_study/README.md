@@ -106,11 +106,15 @@ GenZ's operator-level roofline (`analysis_model`, `get_summary_table`) is used u
 
 6. **Sliding-window and chunked attention.** Layers that only attend to the last W tokens hold only W tokens of KV cache and do only W keys of attention work per query. Both the roofline rows and the memory-capacity check (`max_batch`, `max_context`) account for this (`sanity.py` §7).
 
+7. **Linear and sparse attention (Kimi K3.1 Pro).** 69 of its 93 layers use Kimi Delta Attention, a linear attention whose cache is a fixed 96 × 128 × 128 state per layer per sequence. Decode reads and writes that state once per token. Prefill uses the chunked form, approximated as attention over a 192-key span (a 64-token chunk plus the 128-wide state). The other 24 layers use MLA with DeepSeek Sparse Attention: a 32-head indexer scores every cached token, and attention reads only the top 2,048. Their KV cache still holds every token (576 elements for MLA plus a 128-element indexer key). The capacity check uses these sizes directly (`kv_elems_linear` in `models.py`, `sanity.py` §7b). The state is held at the study precision, like the KV cache.
+
+8. **Latent MoE (Kimi K3.1 Pro).** Routed experts work in a 3,584-wide latent: the 7,168-wide hidden state is projected down before routing and back up after. Expert All-to-All payloads are therefore half as wide. The latent projections are replicated on each TP rank. With TP > 1 the routed output is AllReduced in the latent before its norm, an extra collective per layer on top of the full-width AllReduce for the shared experts.
+
 The builder reproduces GenZ's own `decode_modeling` latency for Llama-70B to four decimal places.
 
 ### Models
 
-The brief's four models, plus five more added so the study covers today's most-deployed open-weight frontier models:
+The brief's four models, plus six more added so the study covers today's most-deployed open-weight frontier models:
 
 | Model | Total / active params | Why it's included | Modelling notes |
 |---|---|---|---|
@@ -123,6 +127,7 @@ The brief's four models, plus five more added so the study covers today's most-d
 | **GLM-4.5** | 355 B / 32 B MoE | Leading Chinese agentic/coding model; 92 layers, the deepest here, so per-layer collective overhead matters most | 3 dense layers + 160 experts top-8 + shared expert; MTP head excluded |
 | **Qwen3-Coder-480B-A35B** | 480 B / 35 B MoE | Largest Qwen; coding agents run long contexts | 256K native context |
 | **Llama 4 Maverick** | 400 B / 17 B MoE | Meta's current open MoE | Alternating dense/MoE (top-1 + shared) layers. 3 of every 4 layers use 8K chunked attention, modelled as an 8K sliding window (an upper bound on its cost). |
+| **Kimi K3.1 Pro** | 2.78 T / 104 B MoE | Largest open model (released November 2026): 5.6 TB of BF16 weights, so it can't fit in fewer than 20 Rubin GPUs. Hybrid linear/sparse attention keeps its cache small. | Config from Hugging Face. 69 KDA + 24 MLA/DSA layers; 896 experts top-16 in a 3,584-wide latent + 2 shared; 1 dense layer. Released with MXFP4 expert weights; evaluated at BF16/FP8 like the others. Vision encoder ignored. |
 
 ### Metric definitions
 
@@ -146,7 +151,7 @@ Unless noted: 72 GPUs, 1K-token output. The "reference parallelism" keeps tensor
 | Llama 70B, GPT-OSS-120B | TP4 |
 | Llama 405B | TP4·PP2 |
 | DeepSeek-V3, Qwen3-235B, GLM-4.5, Qwen3-Coder, Llama 4 Maverick | TP4·EP2 |
-| Kimi K2 | TP4·EP2·PP3 (24 GPUs, so BF16 weights leave room for KV cache on A) |
+| Kimi K2, Kimi K3.1 Pro | TP4·EP2·PP3 (24 GPUs, so BF16 weights leave room for KV cache on A) |
 
 All improvements are given as **× vs A** (A = 1.0×): "1.5× faster" means the time is A's time ÷ 1.5, and "2× throughput" means twice as many tokens/s. Latency speed-ups are geometric means over every batch × context point that fits on configuration A. Full numbers are in `results/tables/improvement_summary.csv` and `slo_tiers.csv`; see also plots `08` and `09`.
 

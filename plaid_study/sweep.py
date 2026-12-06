@@ -66,10 +66,12 @@ def _run(task):
     return rows
 
 
-def main(quick=False):
+def main(quick=False, models=None):
+    """models: run only these keys and merge them into the existing full sweep
+    (rows for those models are replaced, every other row is kept)."""
     os.makedirs(OUT, exist_ok=True)
     tasks = []
-    for mk in MODELS:
+    for mk in (models or MODELS):
         strats = strategies(mk)
         print(f"{mk}: {len(strats)} parallel strategies")
         batches = (1, 16, 128) if quick else BATCHES
@@ -87,6 +89,9 @@ def main(quick=False):
                 print(f"  {i}/{len(tasks)}  {time.time()-t0:.0f}s", flush=True)
     df = pd.DataFrame(rows)
     path = os.path.join(OUT, "sweep_replica_quick.csv.gz" if quick else "sweep_replica.csv.gz")
+    if models and os.path.exists(path):
+        old = pd.read_csv(path)
+        df = pd.concat([old[~old["model"].isin(models)], df], ignore_index=True)
     df.to_csv(path, index=False, compression="gzip")
     print(f"wrote {len(df)} rows to {path} in {time.time()-t0:.0f}s")
     if "error" in df and df["error"].notna().any():
@@ -96,4 +101,6 @@ def main(quick=False):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--models", nargs="+", default=None,
+                    help="run only these models and merge into the existing sweep")
     main(**vars(ap.parse_args()))

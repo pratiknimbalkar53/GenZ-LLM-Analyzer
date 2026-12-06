@@ -66,7 +66,8 @@ def main():
     published = {"llama3.1-70b": (70.6, 70.6), "llama3.1-405b": (405.9, 405.9),
                  "deepseek-v3": (671, 37), "qwen3-235b-a22b": (235, 22),
                  "kimi-k2": (1040, 32), "gpt-oss-120b": (116.8, 5.1), "glm-4.5": (355, 32),
-                 "qwen3-coder-480b": (480, 35), "llama4-maverick": (400, 17)}
+                 "qwen3-coder-480b": (480, 35), "llama4-maverick": (400, 17),
+                 "kimi-k3.1-pro": (2780, 104)}
     for k, mc in MODELS.items():
         pc = param_count(mc)
         pt, pa = published[k]
@@ -75,6 +76,8 @@ def main():
         check(abs(pc["total_B"] - pt) / pt < 0.02, f"{k}: total params within 2 %")
     say("- DeepSeek-V3 and Kimi K2 active counts are high by ~3-5 B because MLA is "
         "approximated by GQA (see models.py); totals within ~1 %.")
+    say("- kimi-k3.1-pro: published total is the safetensors count (2,780.1 B incl. a 0.4 B "
+        "vision encoder, not modelled); active is high by ~3 B for the same MLA-as-GQA reason.")
     say("- gpt-oss-120b active count is high by ~0.6 B: published 5.1 B excludes the "
         "embedding table, which is counted here.\n")
 
@@ -181,6 +184,26 @@ def main():
     b = evaluate("gpt-oss-120b", "bf16", 1, 131072 - 1024, 1024, 4, 1, 1)["A"]["tpot_ms"]
     check(b > a, f"gpt-oss-120b TPOT still grows with context via its full-attention layers: "
           f"32K {a:.2f} ms, 128K {b:.2f} ms")
+    say()
+
+    say("## 7b. Kimi K3.1 Pro: linear (KDA) + sparse (DSA) attention\n")
+    r = evaluate("kimi-k3.1-pro", "bf16", 1, 131072 - 1024, 1024, 4, 2, 1)["A"]
+    # TP*EP = 8: KDA 12 heads/GPU x 128 x 128 state + 3-step short-conv state on q,k,v;
+    # 24 MLA layers x (2 x 1 KV head x 144 latent-as-GQA + 128 indexer key) per token; 2 B.
+    fixed = 69 * (12 * 128 * 128 + 3 * 3 * 12 * 128)
+    exp = (fixed + 24 * (2 * 144 + 128) * 131072) * 2 / 1e9
+    check(close(r["kv_gb"], exp, 1e-3),
+          f"Kimi K3.1 Pro cache at 128K, TP4xEP2: {r['kv_gb']:.3f} GB (hand calc {exp:.3f}; "
+          f"KDA state is fixed at {fixed * 2 / 1e6:.0f} MB, only 24 of 93 layers grow with context)")
+    a = evaluate("kimi-k3.1-pro", "bf16", 1, 32768, 1024, 4, 2, 1)["A"]
+    b = evaluate("kimi-k3.1-pro", "bf16", 1, 131072 - 1024, 1024, 4, 2, 1)["A"]
+    # extra indexer-key reads: 24 layers x 128 elem x 2 B x extra context, at A's 19.2 TB/s
+    d_ctx = (131072 - 1024 + 512) - (32768 + 512)
+    exp_ms = 24 * 128 * 2 * d_ctx / (hw.CONFIGS["A"].gpu.hbm_bw_gbps * 1e9) * 1e3
+    check(close(b["dec_attn_ms"] - a["dec_attn_ms"], exp_ms, 0.15),
+          f"Kimi K3.1 Pro decode attention grows only through the DSA indexer (top-2048 attention "
+          f"and KDA state are fixed): attention 32K {a['dec_attn_ms']:.3f} ms, 128K "
+          f"{b['dec_attn_ms']:.2f} ms; TPOT {a['tpot_ms']:.2f} -> {b['tpot_ms']:.2f} ms")
     say()
 
     say("## 8. First-order behaviour\n")
