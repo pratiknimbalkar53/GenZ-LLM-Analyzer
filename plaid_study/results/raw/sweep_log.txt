@@ -10,3 +10,4 @@ qwen3-235b-a22b: 100 parallel strategies
   20000/25440  136s
   25000/25440  166s
 wrote 101760 rows to /home/user/abhibambhaniya/genz-llm-analyzer/plaid_study/results/raw/sweep_replica.csv.gz in 176s
+2026-12-06 kimi-k3.1-pro: 89 strategies, 8544 points x 4 configs, merged with --models (324,096 rows total)

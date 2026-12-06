@@ -32,7 +32,10 @@
 - **PASS** qwen3-coder-480b: total params within 2 %
 - llama4-maverick: total 400.7 B (published 400), active 17.2 B (published 17)
 - **PASS** llama4-maverick: total params within 2 %
+- kimi-k3.1-pro: total 2780.8 B (published 2780), active 106.7 B (published 104)
+- **PASS** kimi-k3.1-pro: total params within 2 %
 - DeepSeek-V3 and Kimi K2 active counts are high by ~3-5 B because MLA is approximated by GQA (see models.py); totals within ~1 %.
+- kimi-k3.1-pro: published total is the safetensors count (2,780.1 B incl. a 0.4 B vision encoder, not modelled); active is high by ~3 B for the same MLA-as-GQA reason.
 - gpt-oss-120b active count is high by ~0.6 B: published 5.1 B excludes the embedding table, which is counted here.
 
 ## 3. Our builder + network model reproduces GenZ native (config A)
@@ -74,6 +77,11 @@
 - **PASS** gpt-oss-120b KV at 128K, TP4: 1.209 GB (hand calc 1.209; windowed layers hold only 128 tokens)
 - **PASS** Llama 4 Maverick KV at 128K, TP4xEP2: 0.956 GB (hand calc 0.956; 36 of 48 layers chunked to 8K)
 - **PASS** gpt-oss-120b TPOT still grows with context via its full-attention layers: 32K 0.86 ms, 128K 0.91 ms
+
+## 7b. Kimi K3.1 Pro: linear (KDA) + sparse (DSA) attention
+
+- **PASS** Kimi K3.1 Pro cache at 128K, TP4xEP2: 2.646 GB (hand calc 2.646; KDA state is fixed at 29 MB, only 24 of 93 layers grow with context)
+- **PASS** Kimi K3.1 Pro decode attention grows only through the DSA indexer (top-2048 attention and KDA state are fixed): attention 32K 0.015 ms, 128K 0.05 ms; TPOT 5.62 -> 5.66 ms
 
 ## 8. First-order behaviour
 

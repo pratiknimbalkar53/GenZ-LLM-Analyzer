@@ -23,7 +23,7 @@ python -m plaid_study.analysis    # tables (results/tables/*.csv) and plots (res
 |---|---|
 | `hardware.py` | Rubin and Plaid GPU specs, link levels, configurations A–D, unit conversions |
 | `collectives.py` | Two-level (package + NVLink switch) collective communication model |
-| `models.py` | Model configs (9 models) and layer builders (MoE, DeepSeek and sliding-window handling, see below) |
+| `models.py` | Model configs (10 models) and layer builders (MoE, DeepSeek, sliding-window, and Kimi K3.1 linear/sparse-attention handling, see below) |
 | `engine.py` | Evaluates one operating point on A–D using GenZ's operator roofline |
 | `sanity.py`, `sweep.py`, `analysis.py` | Checks, the parameter sweep, tables and plots |
 | `results/hardware_configs.json` | Machine-readable hardware configurations |
@@ -187,15 +187,15 @@ Plot `09` shows the advantage over A continuously from 25 to 3,200 tok/s/user.
 
 | vs. A | Time per output token | Time to first token | Best throughput at ≥50 tok/s/user | **at ≥100 tok/s/user** | at ≥200 tok/s/user | at ≥400 tok/s/user |
 |---|---|---|---|---|---|---|
-| **B: 2× HBM** | 1.21–1.74× faster | 1.00–1.04× | 1.4–3.5× | **1.9–4.4×** | 2.0–8.5× | 2.0–5.4× |
-| **C: Plaid links** | 1.12–1.78× faster | 1.10–1.42× faster | 1.00–1.15× | **1.00–1.81×** | 1.0–3.1× | 1.0–2.9× |
-| **D: Full Plaid** | 1.73–2.95× faster | 1.10–1.48× faster | 1.7–3.8× | **1.9–4.9×** | 2.0–17× | 2.0–16× |
+| **B: 2× HBM** | 1.21–1.74× faster | 1.00–1.05× | 1.4–3.5× | **1.9–4.4×** | 2.0–8.5× | 2.0–5.4× |
+| **C: Plaid links** | 1.12–1.78× faster | 1.10–1.42× faster | 1.00–1.32× | **1.00–2.62×** | 1.0–3.1× | 1.0–2.9× |
+| **D: Full Plaid** | 1.73–2.95× faster | 1.10–1.48× faster | 1.7–3.8× | **1.9–6.5×** | 2.0–17× | 2.0–16× |
 
-Ranges cover all nine models in both BF16 and FP8, at 72 GPUs with 8K context. Collective start-up is 1 µs inside a package and 5 µs across the NVLink switch (see Method). Under GenZ's original flat 5 µs, C's TPOT gain would be 1.04–1.15× and D's 1.41–1.85×; the throughput columns change much less.
+Ranges cover all ten models in both BF16 and FP8, at 72 GPUs with 8K context. Kimi K3.1 Pro sets the top of the 100 tok/s/user column for C (2.6×) and D (6.5×); without it, those would be 1.81× and 4.9×. Collective start-up is 1 µs inside a package and 5 µs across the NVLink switch (see Method). Under GenZ's original flat 5 µs, C's TPOT gain would be 1.04–1.15× and D's 1.41–1.85× (Kimi K3.1 Pro, run separately: C 1.08–1.11×, D 1.51–1.60×); the throughput columns change much less.
 
-**The faster the per-user target, the bigger Plaid's advantage.** A must shrink its batch to keep each user fast, while D can keep large batches at the same speed. Near the top of A's speed range the ratio grows very large: Llama 405B FP8 reaches 200 tok/s/user on A only at batch 32 (19K tok/s for the rack), against 334K tok/s on D, which is 17×. Llama 405B in BF16 can't reach 200 tok/s/user on A at all (A tops out at 171), while D reaches 320.
+**The faster the per-user target, the bigger Plaid's advantage.** A must shrink its batch to keep each user fast, while D can keep large batches at the same speed. Near the top of A's speed range the ratio grows very large: Llama 405B FP8 reaches 200 tok/s/user on A only at batch 32 (19K tok/s for the rack), against 334K tok/s on D, which is 17×. Llama 405B in BF16 can't reach 200 tok/s/user on A at all (A tops out at 171), while D reaches 320. Nor can Kimi K3.1 Pro in BF16 (A tops out at 199, D reaches 500).
 
-**The 400 tok/s/user stretch tier.** D beats A by 2.0–15.8× in the 15 of 18 model/precision cases where both reach 400. Llama 405B reaches 400 on no configuration (D tops out at 320 in BF16 and 385 in FP8, because its TP16–32 layouts pay 1 + 5 µs per collective), and A can't reach it for GLM-4.5 in BF16 (A tops out at 372). To get there, A mostly drops to TP1 with nine pipeline stages at batch 16, which avoids collectives altogether. Where D does the same (Kimi K2 FP8, for example), the gain is capacity alone, about 2×. Where D's extra memory and 1 µs on-package collectives let it run TP4 inside one package at batch 64–256, it pulls far ahead: in FP8, Llama 70B 6.8× and Qwen3-235B 5.8×; in BF16, Llama 70B 16× and GPT-OSS-120B 8×. Full numbers are in `slo_tiers.csv`.
+**The 400 tok/s/user stretch tier.** D beats A by 2.0–15.8× in the 15 of 20 model/precision cases where both reach 400. Kimi K3.1 Pro reaches 400 only with the package links: A tops out at 280 tok/s/user and B at 367 in FP8, while C reaches 500 and D 830 (in BF16 only D reaches it). Llama 405B reaches 400 on no configuration (D tops out at 320 in BF16 and 385 in FP8, because its TP16–32 layouts pay 1 + 5 µs per collective), and A can't reach it for GLM-4.5 in BF16 (A tops out at 372). To get there, A mostly drops to TP1 with nine pipeline stages at batch 16, which avoids collectives altogether. Where D does the same (Kimi K2 FP8, for example), the gain is capacity alone, about 2×. Where D's extra memory and 1 µs on-package collectives let it run TP4 inside one package at batch 64–256, it pulls far ahead: in FP8, Llama 70B 6.8× and Qwen3-235B 5.8×; in BF16, Llama 70B 16× and GPT-OSS-120B 8×. Full numbers are in `slo_tiers.csv`.
 
 **Plot `09` is jagged at high targets.** The sweep's batch and parallelism grid is discrete, and the best layout switches abruptly near each configuration's ceiling.
 
@@ -209,7 +209,7 @@ The smallest gains are on Qwen3-235B (1.21–1.29×). It is a sparse MoE with sm
 
 ### 2. HBM capacity drives throughput
 
-At the same parallelism, 576 GB lets each replica hold 2.1–3.2× more concurrent sequences. For example, Llama 70B at TP4 with 8K context goes from 362 to 772 sequences (`capacity.csv`).
+At the same parallelism, 576 GB lets each replica hold 2.1–5.2× more concurrent sequences (5.2× for Kimi K3.1 Pro in BF16, whose weights take 236 of A's 288 GB at TP4·EP2·PP3; 2.1–3.2× for the other models). For example, Llama 70B at TP4 with 8K context goes from 362 to 772 sequences (`capacity.csv`).
 
 When the parallelism can also change, the extra capacity lets the model run on fewer GPUs per replica, so the rack holds more replicas. At 100 tok/s/user in FP8 (`slo_tiers.csv`):
 
@@ -218,6 +218,7 @@ When the parallelism can also change, the extra capacity lets the model run on f
 | Llama 70B | TP4 (18 replicas) | TP2 (36 replicas) |
 | DeepSeek-V3, Kimi K2, GLM-4.5, Qwen3-Coder | TP8 (9 replicas) | TP4 (18 replicas) |
 | Qwen3-235B, Llama 4 Maverick | TP4 | TP2 |
+| Kimi K3.1 Pro | EP4·PP3 (6 replicas, batch 32) | TP16 (4 replicas, batch 256) |
 
 That roughly doubles rack throughput or more. In BF16, DeepSeek-V3 doesn't fit on 4 Rubin GPUs at all, but does fit on 4 Plaid GPUs (plot `06`).
 
@@ -274,6 +275,12 @@ Once memory time has been halved, the remaining communication time is a bigger s
   - Llama 4 Maverick FP8, 32K-prompt prefill: NVLink communication shrinks 2.8×, from 20.7 ms to 7.4 ms (4.1 ms NVLink + 3.3 ms on-package), in a 46 ms step (plot `07b`).
 - **GPT-OSS-120B is the fastest model per user**: up to 3,600 tok/s/user on A and 7,200 on D in FP8 (2.0×). Even at 100 tok/s/user it runs at TP1, so the package can't help it (C 1.00×) and D's 1.9–2.1× comes entirely from HBM.
 - **Sliding-window attention multiplies capacity at long context.** GPT-OSS-120B (half its layers windowed to 128 tokens) and Llama 4 Maverick (3/4 of layers chunked to 8K) need far less KV cache at 128K. Llama 4 Maverick at batch 1 fits its full 1M-token context in every configuration.
+- **Kimi K3.1 Pro gains the most of any model: 6.0× at 100 tok/s/user in FP8 and 6.5× in BF16.** It has 2.78 T parameters (5.6 TB in BF16, at least 20 Rubin GPUs just for weights), but light attention: 69 of 93 layers use linear attention with a fixed state, and the rest attend to their top 2,048 tokens, so its cache is only tens of MB per sequence.
+  - Its cost is the experts. With 16 of 896 experts per token, batch 256 touches nearly every expert, so each GPU rereads almost all its weights every step.
+  - That squeezes A from both sides. Narrow replicas (12–24 GPUs) are HBM-bound; wide ones (32–64 GPUs) spend 5–9 ms per token on communication, mostly expert All-to-All. A's best at 100 tok/s/user is EP4·PP3 at batch 32: 21K tok/s for the rack.
+  - D has twice the HBM bandwidth, and the package links carry three quarters of the TP traffic, so it runs TP16 at batch 256 at 123 tok/s/user: 126K tok/s.
+  - Both levers matter: B alone gives 2.7–2.9× and C alone up to 2.6×. TPOT at the reference layout: B 1.32–1.43×, C 1.24–1.34×, D 1.93–1.94×.
+  - Top per-user speed: 280 tok/s on A and 830 on D in FP8; 199 and 500 in BF16.
 - **GLM-4.5 and Qwen3-Coder** behave like the other wide MoEs (DeepSeek-V3, Qwen3-235B).
   - TPOT: B 1.25–1.42× faster, D 1.74–1.81×.
   - Throughput at 100 tok/s/user: D 2.5–3.5×.
