@@ -54,7 +54,10 @@ CTX_MAIN = 8192
 #   100 - primary: reasoning / agentic serving (InferenceX GB300 frontier
 #         points ~90-120; NVIDIA's 100 tok/s/user headline)
 #   200 - premium agentic coding (Vera Rubin-era AgentX points 160-200+)
-SLO_TIERS = (50.0, 100.0, 200.0)
+#   400 - stretch: beyond today's GPU serving norms (plain decode, no
+#         speculative decoding); shows which systems can reach it at all
+SLO_TIERS = (50.0, 100.0, 200.0, 400.0)
+INDUSTRY_RANGE = (50.0, 200.0)   # shaded band in plots: current industry practice
 SLO_TOK_S_USER = 100.0       # primary target for "best achievable" numbers
 
 # Validated categorical palette (slots 1-4, fixed order) + secondary encoding.
@@ -368,7 +371,7 @@ def fig_advantage_vs_interactivity(df, bits, tables):
     d = at_n(df[(df.bits == bits) & (df.input_len == CTX_MAIN) & df.fits], N_MAIN)
     fig, axes = _grid_fig(f"Throughput advantage over A vs. interactivity target  ·  {N_MAIN} GPUs, "
                           f"{_fmt_ctx(CTX_MAIN)} in / 1K out, {bits.upper()}, best parallelism & batch per target  ·  "
-                          f"shaded: industry range {SLO_TIERS[0]:.0f}–{SLO_TIERS[-1]:.0f} tok/s/user")
+                          f"shaded: industry range {INDUSTRY_RANGE[0]:.0f}–{INDUSTRY_RANGE[1]:.0f} tok/s/user")
     rows = []
     for ax, mk in zip(axes, MODELS):
         m = d[d.model == mk]
@@ -384,7 +387,7 @@ def fig_advantage_vs_interactivity(df, bits, tables):
                              **{f"{ck}_best_tok_s": best[ck][i] for ck in "ABCD"},
                              **{f"{ck}_x_vs_A": best[ck][i] / best["A"][i] for ck in "BCD"}))
         a_max = m[m.config == "A"].tok_s_user.max()
-        ax.axvspan(SLO_TIERS[0], SLO_TIERS[-1], color="#f0f0f0", zorder=0)
+        ax.axvspan(*INDUSTRY_RANGE, color="#f0f0f0", zorder=0)
         ax.axvline(SLO_TOK_S_USER, color=TEXT2, lw=0.8, ls="--")
         ax.text(SLO_TOK_S_USER, 0.90, f" {SLO_TOK_S_USER:.0f}", transform=ax.get_xaxis_transform(),
                 color=TEXT2, fontsize=7, va="bottom", ha="left")

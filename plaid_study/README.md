@@ -166,28 +166,31 @@ All improvements are given as **× vs A** (A = 1.0×): "1.5× faster" means the 
 
 MLPerf's limits are loose pass/fail floors, not operating targets. Chat services sit around 50 tok/s per user. Reasoning and agentic workloads generate thousands of hidden tokens per answer, so the industry has moved to about **100 tok/s/user**, with Rubin-generation agentic-coding comparisons at 150–200+.
 
-**This study therefore uses three tiers:**
+**This study therefore uses four tiers:**
 - **50 tok/s/user**: chat floor.
 - **100 tok/s/user**: primary target, reasoning and agentic serving. Every "best throughput" number below uses this unless noted.
 - **200 tok/s/user**: premium agentic coding.
+- **400 tok/s/user**: stretch tier, about twice today's premium agentic serving, to show where the trend leads.
 
 Sources: MLCommons/NVIDIA MLPerf posts, SemiAnalysis InferenceMAX/InferenceX, NVIDIA technical blogs (searched December 2026; NVIDIA and SemiAnalysis pages could not be fetched directly from this environment, so figures are from search summaries).
 
 Plot `09` shows the advantage over A continuously from 25 to 3,200 tok/s/user.
 
-**Caveat:** the industry's 100–200 tok/s/user figures are usually reached *with* speculative decoding or multi-token prediction, which GenZ doesn't model. Here every tier is plain one-token-per-step decode, so the 200 tier is a harder bar than it is in production.
+**Caveat:** the industry's 100–200 tok/s/user figures are usually reached *with* speculative decoding or multi-token prediction, which GenZ doesn't model. Here every tier is plain one-token-per-step decode, so the 200 and 400 tiers are harder bars than they are in production. The shaded band in plots `01` and `09` marks the 50–200 industry range.
 
 ### Summary
 
-| vs. A | Time per output token | Time to first token | Best throughput at ≥50 tok/s/user | **at ≥100 tok/s/user** | at ≥200 tok/s/user |
-|---|---|---|---|---|---|
-| **B: 2× HBM** | 1.21–1.74× faster | 1.00–1.04× | 1.4–3.5× | **1.9–4.4×** | 2.0–8.5× |
-| **C: Plaid links** | 1.12–1.78× faster | 1.10–1.42× faster | 1.00–1.15× | **1.00–1.81×** | 1.0–3.1× |
-| **D: Full Plaid** | 1.73–2.95× faster | 1.10–1.48× faster | 1.7–3.8× | **1.9–4.9×** | 2.0–17× |
+| vs. A | Time per output token | Time to first token | Best throughput at ≥50 tok/s/user | **at ≥100 tok/s/user** | at ≥200 tok/s/user | at ≥400 tok/s/user |
+|---|---|---|---|---|---|---|
+| **B: 2× HBM** | 1.21–1.74× faster | 1.00–1.04× | 1.4–3.5× | **1.9–4.4×** | 2.0–8.5× | 2.0–5.4× |
+| **C: Plaid links** | 1.12–1.78× faster | 1.10–1.42× faster | 1.00–1.15× | **1.00–1.81×** | 1.0–3.1× | 1.0–2.9× |
+| **D: Full Plaid** | 1.73–2.95× faster | 1.10–1.48× faster | 1.7–3.8× | **1.9–4.9×** | 2.0–17× | 2.0–16× |
 
 Ranges cover all nine models in both BF16 and FP8, at 72 GPUs with 8K context. Collective start-up is 1 µs inside a package and 5 µs across the NVLink switch (see Method). Under GenZ's original flat 5 µs, C's TPOT gain would be 1.04–1.15× and D's 1.41–1.85×; the throughput columns change much less.
 
 **The faster the per-user target, the bigger Plaid's advantage.** A must shrink its batch to keep each user fast, while D can keep large batches at the same speed. Near the top of A's speed range the ratio grows very large: Llama 405B FP8 reaches 200 tok/s/user on A only at batch 32 (19K tok/s for the rack), against 334K tok/s on D, which is 17×. Llama 405B in BF16 can't reach 200 tok/s/user on A at all (A tops out at 171), while D reaches 320.
+
+**The 400 tok/s/user stretch tier.** D beats A by 2.0–15.8× in the 15 of 18 model/precision cases where both reach 400. Llama 405B reaches 400 on no configuration (D tops out at 320 in BF16 and 385 in FP8, because its TP16–32 layouts pay 1 + 5 µs per collective), and A can't reach it for GLM-4.5 in BF16 (A tops out at 372). To get there, A mostly drops to TP1 with nine pipeline stages at batch 16, which avoids collectives altogether. Where D does the same (Kimi K2 FP8, for example), the gain is capacity alone, about 2×. Where D's extra memory and 1 µs on-package collectives let it run TP4 inside one package at batch 64–256, it pulls far ahead: in FP8, Llama 70B 6.8× and Qwen3-235B 5.8×; in BF16, Llama 70B 16× and GPT-OSS-120B 8×. Full numbers are in `slo_tiers.csv`.
 
 **Plot `09` is jagged at high targets.** The sweep's batch and parallelism grid is discrete, and the best layout switches abruptly near each configuration's ceiling.
 

@@ -63,18 +63,25 @@ def _logfmt(ax, axis="y"):
 def heat_tiers(df):
     """D vs A best-throughput multiple at each interactivity tier, all models."""
     imp = an.improvement_table(df)
+    n = len(an.SLO_TIERS)
     cols = [(b, s) for b in ("bf16", "fp8") for s in an.SLO_TIERS]
-    M = np.array([[imp[(imp.model == mk) & (imp.bits == b)][f"D_best_x_at_{s:.0f}"].iloc[0] for b, s in cols]
-                  for mk in MODELS])
+    row = lambda mk, b: imp[(imp.model == mk) & (imp.bits == b)].iloc[0]
+    M = np.array([[row(mk, b)[f"D_best_x_at_{s:.0f}"] for b, s in cols] for mk in MODELS])
+    Dok = np.array([[np.isfinite(row(mk, b)[f"D_best_tok_s_at_{s:.0f}"]) for b, s in cols] for mk in MODELS])
     cmap = LinearSegmentedColormap.from_list("plaid", ["#213149", "#2f4f80", "#56769e", "#95b4df", "#cfe3fe"])
-    fig, ax = plt.subplots(figsize=(11.5, 6.6))
+    fig, ax = plt.subplots(figsize=(3.4 + 2.0 * len(cols), 6.6))
     shown = np.log(np.clip(np.nan_to_num(M, nan=1.0), 1, 16))
+    shown[~np.isfinite(M) & Dok] = np.log(16)        # A cannot reach it: brightest
     ax.imshow(shown, cmap=cmap, aspect="auto", vmin=0, vmax=np.log(16))
     for i in range(M.shape[0]):
         for j in range(M.shape[1]):
             v = M[i, j]
-            txt = "A can't\nreach" if not np.isfinite(v) else (f"{v:.1f}×" if v < 10 else f"{v:.0f}×")
-            dark = np.isfinite(v) and v >= 3.0
+            if np.isfinite(v):
+                txt, dark = (f"{v:.1f}×" if v < 10 else f"{v:.0f}×"), v >= 3.0
+            elif Dok[i, j]:
+                txt, dark = "A can't\nreach", True
+            else:
+                txt, dark = "Neither\nreaches", False
             ax.text(j, i, txt, ha="center", va="center", fontsize=19 if np.isfinite(v) else 13,
                     color="#0a0f1f" if dark else INK, fontweight="medium")
     ax.set_xticks(range(len(cols)))
@@ -83,10 +90,10 @@ def heat_tiers(df):
     ax.tick_params(length=0); ax.grid(False)
     for s in ax.spines.values():
         s.set_visible(False)
-    ax.axvline(2.5, color=BG, lw=6)
+    ax.axvline(n - 0.5, color=BG, lw=6)
     ax.xaxis.tick_top()
-    ax.text(1, -1.25, "BF16 · min tok/s per user", ha="center", fontsize=17, color=INK_SUB)
-    ax.text(4, -1.25, "FP8 · min tok/s per user", ha="center", fontsize=17, color=INK_SUB)
+    ax.text((n - 1) / 2, -1.25, "BF16 · min tok/s per user", ha="center", fontsize=17, color=INK_SUB)
+    ax.text(n + (n - 1) / 2, -1.25, "FP8 · min tok/s per user", ha="center", fontsize=17, color=INK_SUB)
     _save(fig, "f1_heat_tiers")
 
 
@@ -94,7 +101,7 @@ def pareto(df, bits="fp8", models=BRIEF):
     d = an.at_n(df[(df.bits == bits) & (df.input_len == an.CTX_MAIN) & df.fits], an.N_MAIN)
     fig, axes = plt.subplots(1, len(models), figsize=(16, 5.2))
     for ax, mk in zip(axes, models):
-        for lo, hi in ((an.SLO_TIERS[0], an.SLO_TIERS[-1]),):
+        for lo, hi in (an.INDUSTRY_RANGE,):
             ax.axvspan(lo, hi, color="#232537", zorder=0)
         for ck in "ABCD":
             s = d[(d.model == mk) & (d.config == ck)]
@@ -119,7 +126,7 @@ def advantage(df, bits="fp8", models=BRIEF):
         m = d[d.model == mk]
         best = {ck: np.array([m[(m.config == ck) & (m.tok_s_user >= g)].tok_s_system.max() for g in G])
                 for ck in "ABCD"}
-        ax.axvspan(an.SLO_TIERS[0], an.SLO_TIERS[-1], color="#232537", zorder=0)
+        ax.axvspan(*an.INDUSTRY_RANGE, color="#232537", zorder=0)
         for ck in "BCD":
             r = best[ck] / best["A"]
             ok = np.isfinite(r)
